@@ -7,4 +7,6 @@ RUN CGO_ENABLED=0 GOFLAGS=-mod=mod GOBIN=/out go install github.com/minio/minio@
 FROM alpine:3.22
 COPY --from=build /out/minio /usr/local/bin/minio
 USER 65532:65532
+# Health is checked by the Kubernetes probes of the pod it runs in.
+HEALTHCHECK NONE
 ENTRYPOINT ["/usr/local/bin/minio"]

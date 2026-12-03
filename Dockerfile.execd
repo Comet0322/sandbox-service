@@ -16,4 +16,6 @@ FROM alpine:3.22
 RUN apk add --no-cache curl tar zstd
 COPY --from=build /out/execd /usr/local/bin/execd
 USER 65532:65532
+# Health is checked by the Kubernetes probes of the pod it runs in.
+HEALTHCHECK NONE
 ENTRYPOINT ["/usr/local/bin/execd"]
