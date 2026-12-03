@@ -1,0 +1,89 @@
+#!/usr/bin/env sh
+# Prints the objects one sandbox namespace needs, to pipe into kubectl apply:
+#   - Role and RoleBinding: the service's ServiceAccount may create, delete,
+#     get, list and watch pods there, and read the anchor Deployment;
+#   - the anchor Deployment (no replicas) the pods name as their owner;
+#   - NetworkPolicies: sandbox pods accept traffic only from the service's
+#     pods, and reach only DNS and the object store, plus what
+#     EXTRA_EGRESS_FILE adds (a YAML list of NetworkPolicy egress rules).
+#
+#   deploy/namespace/render.sh SANDBOX_NS SERVICE_NS | kubectl apply -f -
+#
+# Object store egress: OBJECT_STORE_NAMESPACE (+ OBJECT_STORE_PORT, default
+# 9000) for one inside the cluster, or OBJECT_STORE_CIDR for one outside.
+set -eu
+ns=${1:?sandbox namespace}
+svc=${2:?service namespace}
+port=${OBJECT_STORE_PORT:-9000}
+cat <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: sandbox-service, namespace: $ns}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, delete, get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [sandbox-pods]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: sandbox-service, namespace: $ns}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: sandbox-service}
+subjects:
+  - {kind: ServiceAccount, name: sandbox-service, namespace: $svc}
+---
+# The anchor: never runs anything. The service's pods here name it as their
+# owner, so tools that follow owners show them under it and deleting it
+# deletes them.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: sandbox-pods, namespace: $ns}
+spec:
+  replicas: 0
+  selector: {matchLabels: {app.kubernetes.io/name: sandbox-pods-anchor}}
+  template:
+    metadata: {labels: {app.kubernetes.io/name: sandbox-pods-anchor}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: anchor
+          image: registry.k8s.io/pause:3.10
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sandbox-service-sandboxes, namespace: $ns}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/managed-by: sandbox-service}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $svc}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: sandbox-service}}
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+EOF
+if [ -n "${OBJECT_STORE_NAMESPACE:-}" ]; then
+cat <<EOF
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $OBJECT_STORE_NAMESPACE}}
+      ports: [{port: $port, protocol: TCP}]
+EOF
+elif [ -n "${OBJECT_STORE_CIDR:-}" ]; then
+cat <<EOF
+    - to:
+        - ipBlock: {cidr: $OBJECT_STORE_CIDR}
+      ports: [{port: $port, protocol: TCP}]
+EOF
+fi
+if [ -n "${EXTRA_EGRESS_FILE:-}" ]; then
+	sed 's/^/    /' "$EXTRA_EGRESS_FILE"
+fi

@@ -1,0 +1,6 @@
+.git
+.scratch
+deploy
+docs
+test
+*.md

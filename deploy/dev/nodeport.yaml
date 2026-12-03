@@ -1,0 +1,10 @@
+# The API on a node port, so tests on the host reach it through replica
+# restarts (a port-forward stays tied to one pod).
+apiVersion: v1
+kind: Service
+metadata: {name: sandbox-service-nodeport}
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: control}
+  ports:
+    - {name: api, port: 8080, targetPort: api, nodePort: 30890}

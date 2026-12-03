@@ -1,0 +1,11 @@
+# Extra egress for the namespaces that run Multica pods, for
+# EXTRA_EGRESS_FILE of deploy/namespace/render.sh: the sandbox manager, the
+# git MCP and the LLM gateway. NetworkPolicy rules add up; everything else
+# stays closed. PLACEHOLDER namespaces and ports.
+- to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: multica}}
+      podSelector: {matchLabels: {app.kubernetes.io/name: sandbox-manager}}
+  ports: [{port: 8080, protocol: TCP}]
+- to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ai-gateways}}
+  ports: [{port: 443, protocol: TCP}, {port: 8080, protocol: TCP}]

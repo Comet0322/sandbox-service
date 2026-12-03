@@ -1,0 +1,714 @@
+// Package config reads the operator's configuration: the namespaces the
+// service may create pods in, the clients and their keys, and the runtimes
+// with their pod templates. Everything is checked at start, so a mistake
+// stops the service instead of failing a request later.
+package config
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"sigs.k8s.io/yaml"
+)
+
+// Defaults.
+const (
+	DefaultExecdPort      = 44772
+	DefaultMax            = 10
+	DefaultWarm           = 1
+	DefaultStartTimeout   = 3 * time.Minute
+	DefaultWarmMaxAge     = 24 * time.Hour
+	DefaultExpiry         = 24 * time.Hour
+	DefaultMaxExpiry      = 7 * 24 * time.Hour
+	DefaultPausedTTL      = 12 * time.Hour
+	DefaultSnapshotRetain = 12 * time.Hour
+	DefaultSnapshotSize   = "2Gi"
+	DefaultStartFailures  = 3
+	DefaultPresignTTL     = 10 * time.Minute
+)
+
+// Duration is a time.Duration written as "90s", "10m" or "24h".
+type Duration struct{ time.Duration }
+
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("a duration is a string such as \"10m\": %w", err)
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	if v < 0 {
+		return fmt.Errorf("duration %q is negative", s)
+	}
+	d.Duration = v
+	return nil
+}
+
+func (d Duration) MarshalJSON() ([]byte, error) { return json.Marshal(d.String()) }
+
+func (d Duration) or(def time.Duration) time.Duration {
+	if d.Duration == 0 {
+		return def
+	}
+	return d.Duration
+}
+
+// Config is the whole configuration file.
+type Config struct {
+	// Instance labels every pod; two deployments sharing a namespace never
+	// touch each other's pods.
+	Instance string `json:"instance"`
+	// GatewayHost is what endpoints return: host[:port], without a scheme,
+	// as clients reach the gateway.
+	GatewayHost string              `json:"gateway_host"`
+	Database    Database            `json:"database"`
+	Secrets     Secrets             `json:"secrets"`
+	ObjectStore ObjectStore         `json:"object_store"`
+	Execd       Execd               `json:"execd"`
+	Namespaces  []*Namespace        `json:"namespaces"`
+	Clients     map[string]*Client  `json:"clients"`
+	Runtimes    map[string]*Runtime `json:"runtimes"`
+
+	dir string
+}
+
+type Database struct {
+	URLFile string `json:"url_file"`
+	URL     string `json:"-"`
+}
+
+type Secrets struct {
+	// MasterKeyFile holds the secret every token is derived from; control
+	// and gateway replicas share it.
+	MasterKeyFile string `json:"master_key_file"`
+	// PayloadKeyFile holds the key that encrypts a create's env at rest.
+	PayloadKeyFile string `json:"payload_key_file"`
+	Master         []byte `json:"-"`
+	Payload        []byte `json:"-"`
+}
+
+type ObjectStore struct {
+	// Endpoint is host[:port] of the S3-compatible store as the service
+	// reaches it; PresignEndpoint, when set, is the one pods reach.
+	Endpoint        string   `json:"endpoint"`
+	PresignEndpoint string   `json:"presign_endpoint"`
+	Secure          bool     `json:"secure"`
+	Region          string   `json:"region"`
+	Bucket          string   `json:"bucket"`
+	Prefix          string   `json:"prefix"`
+	AccessKeyFile   string   `json:"access_key_file"`
+	SealedKeyFile   string   `json:"secret_key_file"`
+	PresignTTL      Duration `json:"presign_ttl"`
+	AccessKey       string   `json:"-"`
+	SealedKey       string   `json:"-"`
+}
+
+type Execd struct {
+	Image           string `json:"image"`
+	ImagePullPolicy string `json:"image_pull_policy"`
+	Port            int    `json:"port"`
+}
+
+type Namespace struct {
+	Name string `json:"name"`
+	// SoftCap is how many of this instance's pods the namespace takes at
+	// most; zero means no cap (its ResourceQuota stays the hard limit).
+	SoftCap int `json:"soft_cap"`
+	// Owner is "deployment/<name>": the anchor every pod there names as its
+	// owner. Empty for none.
+	Owner string `json:"owner"`
+	// StartFailures in a row make the namespace unhealthy.
+	StartFailures int `json:"start_failures"`
+}
+
+type Client struct {
+	KeyFile        string   `json:"key_file"`
+	Runtimes       []string `json:"runtimes"`
+	DefaultRuntime string   `json:"default_runtime"`
+	KeyHash        [32]byte `json:"-"`
+}
+
+// Runtime is one kind of sandbox.
+type Runtime struct {
+	Template string `json:"template"`
+	// Execd is where clients' commands run: "sidecar" (default) runs them in
+	// execd's own container, beside the workload; "workload" puts execd
+	// into the workload container, so commands run there (OMA's harness
+	// needs this). Either way a sidecar execd serves the service's snapshots.
+	Execd string `json:"execd"`
+	// Start, with execd: workload, is when the workload's command starts:
+	// "" (with the pod) or "on_bind" (when a sandbox takes the pod, with the
+	// create's env). on_bind lets a warm pod wait without its workload
+	// running, for a workload that needs per-sandbox settings to start.
+	Start string `json:"start"`
+	// Container is the workload container; empty means the only one.
+	Container    string      `json:"container"`
+	Namespaces   []string    `json:"namespaces"`
+	Warm         *int        `json:"warm"`
+	Max          int         `json:"max"`
+	StartTimeout Duration    `json:"start_timeout"`
+	WarmMaxAge   Duration    `json:"warm_max_age"`
+	Ports        []string    `json:"ports"`
+	Credential   *Credential `json:"credential"`
+	Expiry       Expiry      `json:"expiry"`
+	PausedTTL    Duration    `json:"paused_ttl"`
+	Snapshot     *Snapshot   `json:"snapshot"`
+	IdlePolicy   *IdlePolicy `json:"idle_policy"`
+
+	Name     string      `json:"-"`
+	Pod      *corev1.Pod `json:"-"`
+	Workload int         `json:"-"`
+	UID      int64       `json:"-"`
+	GID      int64       `json:"-"`
+	Hash     string      `json:"-"`
+	PortSet  []PortRange `json:"-"`
+	// SnapshotMount is where the snapshot volume is mounted in the workload
+	// container.
+	SnapshotMount string `json:"-"`
+	MaxBytes      int64  `json:"-"`
+}
+
+type Credential struct {
+	Container string `json:"container"`
+	Env       string `json:"env"`
+}
+
+type Expiry struct {
+	Default Duration `json:"default"`
+	Max     Duration `json:"max"`
+}
+
+type Snapshot struct {
+	Volume  string   `json:"volume"`
+	Include []string `json:"include"`
+	Exclude []string `json:"exclude"`
+	MaxSize string   `json:"max_size"`
+	Retain  Duration `json:"retain"`
+}
+
+type IdlePolicy struct {
+	IdleTimeout  Duration `json:"idle_timeout"`
+	OnIdle       string   `json:"on_idle"`
+	WakeOnAccess *bool    `json:"wake_on_access"`
+}
+
+// PortRange is one port or an inclusive range.
+type PortRange struct{ From, To int }
+
+func (r PortRange) Has(p int) bool { return p >= r.From && p <= r.To }
+
+// HasPort reports whether the gateway may forward to port of this runtime.
+func (r *Runtime) HasPort(port, execd int) bool {
+	if port == execd {
+		return true
+	}
+	for _, pr := range r.PortSet {
+		if pr.Has(port) {
+			return true
+		}
+	}
+	return false
+}
+
+// WarmCount is how many warm pods the runtime keeps.
+func (r *Runtime) WarmCount() int {
+	if r.Warm == nil {
+		return DefaultWarm
+	}
+	return *r.Warm
+}
+
+// StartTimeoutOr and the like return a setting or its default.
+func (r *Runtime) StartTimeoutOr() time.Duration { return r.StartTimeout.or(DefaultStartTimeout) }
+func (r *Runtime) WarmMaxAgeOr() time.Duration   { return r.WarmMaxAge.or(DefaultWarmMaxAge) }
+func (r *Runtime) ExpiryDefault() time.Duration  { return r.Expiry.Default.or(DefaultExpiry) }
+func (r *Runtime) ExpiryMax() time.Duration      { return r.Expiry.Max.or(DefaultMaxExpiry) }
+func (r *Runtime) PausedTTLOr() time.Duration    { return r.PausedTTL.or(DefaultPausedTTL) }
+func (r *Runtime) SnapshotRetain() time.Duration {
+	if r.Snapshot == nil {
+		return DefaultSnapshotRetain
+	}
+	return r.Snapshot.Retain.or(DefaultSnapshotRetain)
+}
+
+// InWorkload reports whether clients' execd runs in the workload container.
+func (r *Runtime) InWorkload() bool { return r.Execd == "workload" }
+
+// ServicePort is the port of the sidecar execd the service uses: execd's
+// port in sidecar mode, the next one in workload mode.
+func (r *Runtime) ServicePort(execd int) int {
+	if r.InWorkload() {
+		return execd + 1
+	}
+	return execd
+}
+
+// Image is the workload container's image.
+func (r *Runtime) Image() string { return r.Pod.Spec.Containers[r.Workload].Image }
+
+// Entrypoint is the workload container's command and args.
+func (r *Runtime) Entrypoint() []string {
+	c := r.Pod.Spec.Containers[r.Workload]
+	return append(append([]string{}, c.Command...), c.Args...)
+}
+
+// Load reads and checks the configuration file and everything it names.
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var c Config
+	if err := yaml.UnmarshalStrict(raw, &c); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	c.dir = filepath.Dir(path)
+	if err := c.load(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &c, nil
+}
+
+func (c *Config) path(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(c.dir, p)
+}
+
+func readSecret(path, what string) ([]byte, error) {
+	if path == "" {
+		return nil, fmt.Errorf("%s: no file named", what)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	b = []byte(strings.TrimSpace(string(b)))
+	if len(b) == 0 {
+		return nil, fmt.Errorf("%s: %s is empty", what, path)
+	}
+	return b, nil
+}
+
+func (c *Config) load() error {
+	if c.Instance == "" {
+		return errors.New("instance is required")
+	}
+	if len(c.Instance) > 40 || strings.Trim(c.Instance, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" {
+		return errors.New("instance must be lowercase letters, digits and dashes, at most 40")
+	}
+	if c.GatewayHost == "" {
+		return errors.New("gateway_host is required")
+	}
+	if c.Execd.Image == "" {
+		return errors.New("execd.image is required")
+	}
+	if c.Execd.Port == 0 {
+		c.Execd.Port = DefaultExecdPort
+	}
+	if c.Execd.ImagePullPolicy == "" {
+		c.Execd.ImagePullPolicy = string(corev1.PullIfNotPresent)
+	}
+	url, err := readSecret(c.path(c.Database.URLFile), "database.url_file")
+	if err != nil {
+		return err
+	}
+	c.Database.URL = string(url)
+	if c.Secrets.Master, err = readSecret(c.path(c.Secrets.MasterKeyFile), "secrets.master_key_file"); err != nil {
+		return err
+	}
+	if len(c.Secrets.Master) < 32 {
+		return errors.New("secrets.master_key_file: at least 32 bytes")
+	}
+	if c.Secrets.Payload, err = readSecret(c.path(c.Secrets.PayloadKeyFile), "secrets.payload_key_file"); err != nil {
+		return err
+	}
+	if len(c.Secrets.Payload) < 32 {
+		return errors.New("secrets.payload_key_file: at least 32 bytes")
+	}
+	if err := c.loadObjectStore(); err != nil {
+		return err
+	}
+	ns := map[string]bool{}
+	for _, n := range c.Namespaces {
+		if n.Name == "" || ns[n.Name] {
+			return fmt.Errorf("namespace %q: empty or listed twice", n.Name)
+		}
+		if n.SoftCap < 0 {
+			return fmt.Errorf("namespace %s: soft_cap must not be negative", n.Name)
+		}
+		if n.Owner != "" && !strings.HasPrefix(n.Owner, "deployment/") {
+			return fmt.Errorf("namespace %s: owner must be deployment/<name>", n.Name)
+		}
+		if n.StartFailures == 0 {
+			n.StartFailures = DefaultStartFailures
+		}
+		ns[n.Name] = true
+	}
+	if len(ns) == 0 {
+		return errors.New("at least one namespace is required")
+	}
+	if len(c.Runtimes) == 0 {
+		return errors.New("at least one runtime is required")
+	}
+	for name, r := range c.Runtimes {
+		r.Name = name
+		if err := c.loadRuntime(r, ns); err != nil {
+			return fmt.Errorf("runtime %s: %w", name, err)
+		}
+	}
+	if len(c.Clients) == 0 {
+		return errors.New("at least one client is required")
+	}
+	seen := map[[32]byte]string{}
+	for name, cl := range c.Clients {
+		key, err := readSecret(c.path(cl.KeyFile), "client "+name+" key_file")
+		if err != nil {
+			return err
+		}
+		if len(key) < 16 {
+			return fmt.Errorf("client %s: key shorter than 16 bytes", name)
+		}
+		cl.KeyHash = sha256.Sum256(key)
+		if other, dup := seen[cl.KeyHash]; dup {
+			return fmt.Errorf("clients %s and %s share a key", other, name)
+		}
+		seen[cl.KeyHash] = name
+		if len(cl.Runtimes) == 0 {
+			return fmt.Errorf("client %s: no runtimes", name)
+		}
+		for _, rt := range cl.Runtimes {
+			if c.Runtimes[rt] == nil {
+				return fmt.Errorf("client %s: unknown runtime %s", name, rt)
+			}
+		}
+		if cl.DefaultRuntime != "" && !contains(cl.Runtimes, cl.DefaultRuntime) {
+			return fmt.Errorf("client %s: default_runtime %s is not among its runtimes", name, cl.DefaultRuntime)
+		}
+		if cl.DefaultRuntime == "" && len(cl.Runtimes) == 1 {
+			cl.DefaultRuntime = cl.Runtimes[0]
+		}
+	}
+	return nil
+}
+
+func (c *Config) loadObjectStore() error {
+	o := &c.ObjectStore
+	if o.Endpoint == "" || o.Bucket == "" {
+		return errors.New("object_store.endpoint and object_store.bucket are required")
+	}
+	if o.Region == "" {
+		o.Region = "us-east-1"
+	}
+	o.PresignTTL.Duration = o.PresignTTL.or(DefaultPresignTTL)
+	ak, err := readSecret(c.path(o.AccessKeyFile), "object_store.access_key_file")
+	if err != nil {
+		return err
+	}
+	sk, err := readSecret(c.path(o.SealedKeyFile), "object_store.secret_key_file")
+	if err != nil {
+		return err
+	}
+	o.AccessKey, o.SealedKey = string(ak), string(sk)
+	return nil
+}
+
+func contains(xs []string, x string) bool {
+	for _, y := range xs {
+		if y == x {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Config) loadRuntime(r *Runtime, ns map[string]bool) error {
+	if strings.Trim(r.Name, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" || len(r.Name) > 40 || r.Name == "" {
+		return errors.New("a runtime name is lowercase letters, digits and dashes, at most 40")
+	}
+	if len(r.Namespaces) == 0 {
+		return errors.New("no namespaces")
+	}
+	for _, n := range r.Namespaces {
+		if !ns[n] {
+			return fmt.Errorf("namespace %s is not among the configured namespaces", n)
+		}
+	}
+	if r.Max == 0 {
+		r.Max = DefaultMax
+	}
+	if r.Max < 0 || r.WarmCount() < 0 || r.WarmCount() > r.Max {
+		return fmt.Errorf("warm (%d) must be between 0 and max (%d)", r.WarmCount(), r.Max)
+	}
+	if r.ExpiryDefault() > r.ExpiryMax() {
+		return errors.New("expiry.default exceeds expiry.max")
+	}
+	if r.Execd != "" && r.Execd != "sidecar" && r.Execd != "workload" {
+		return fmt.Errorf("execd %q: sidecar or workload", r.Execd)
+	}
+	if r.Start != "" && (r.Start != "on_bind" || !r.InWorkload()) {
+		return errors.New("start: on_bind, and only with execd: workload")
+	}
+	for _, p := range r.Ports {
+		pr, err := parsePortRange(p)
+		if err != nil {
+			return err
+		}
+		if pr.Has(c.Execd.Port) || pr.Has(c.Execd.Port+1) {
+			return fmt.Errorf("port %s covers execd's ports %d and %d", p, c.Execd.Port, c.Execd.Port+1)
+		}
+		r.PortSet = append(r.PortSet, pr)
+	}
+	if r.IdlePolicy != nil {
+		if r.IdlePolicy.OnIdle == "" {
+			r.IdlePolicy.OnIdle = "pause"
+		}
+		if r.IdlePolicy.OnIdle != "pause" {
+			return errors.New("idle_policy.on_idle: only pause")
+		}
+		if r.IdlePolicy.IdleTimeout.Duration > 0 && r.IdlePolicy.IdleTimeout.Duration < time.Minute {
+			return errors.New("idle_policy.idle_timeout: at least 1m")
+		}
+	}
+	raw, err := os.ReadFile(c.path(r.Template))
+	if err != nil {
+		return fmt.Errorf("template: %w", err)
+	}
+	var pd corev1.Pod
+	if err := yaml.UnmarshalStrict(raw, &pd); err != nil {
+		return fmt.Errorf("template %s: %w", r.Template, err)
+	}
+	if pd.Kind != "" && pd.Kind != "Pod" {
+		return fmt.Errorf("template %s is a %s, not a Pod", r.Template, pd.Kind)
+	}
+	r.Pod = &pd
+	if err := checkTemplate(r); err != nil {
+		return fmt.Errorf("template %s: %w", r.Template, err)
+	}
+	h := sha256.New()
+	h.Write(raw)
+	h.Write([]byte{0})
+	h.Write([]byte(c.Execd.Image))
+	// Every setting that shapes the pod: a change replaces the warm pods.
+	b, _ := json.Marshal(r)
+	h.Write(b)
+	r.Hash = hex.EncodeToString(h.Sum(nil))[:16]
+	return nil
+}
+
+func parsePortRange(s string) (PortRange, error) {
+	from, to, isRange := strings.Cut(strings.TrimSpace(s), "-")
+	a, err := strconv.Atoi(from)
+	if err != nil || a < 1 || a > 65535 {
+		return PortRange{}, fmt.Errorf("port %q: not a port or range", s)
+	}
+	if !isRange {
+		return PortRange{a, a}, nil
+	}
+	b, err := strconv.Atoi(to)
+	if err != nil || b < a || b > 65535 {
+		return PortRange{}, fmt.Errorf("port %q: not a port or range", s)
+	}
+	return PortRange{a, b}, nil
+}
+
+// Reserved names the service adds to every pod.
+const (
+	ExecdContainer        = "execd"
+	RestoreContainer      = "restore"
+	ExecdTmpVolume        = "sandbox-execd-tmp"
+	ExecdBinVolume        = "sandbox-execd-bin"
+	ExecdInstallContainer = "execd-install"
+)
+
+// checkTemplate refuses what a sandbox pod must not have, and finds the
+// workload container, its user and the snapshot volume.
+func checkTemplate(r *Runtime) error {
+	pd := r.Pod
+	s := &pd.Spec
+	switch {
+	case len(s.Containers) == 0:
+		return errors.New("no container")
+	case s.HostNetwork || s.HostPID || s.HostIPC:
+		return errors.New("hostNetwork, hostPID and hostIPC are refused")
+	case s.AutomountServiceAccountToken != nil && *s.AutomountServiceAccountToken:
+		return errors.New("automountServiceAccountToken: true is refused")
+	}
+	for _, v := range s.Volumes {
+		if v.HostPath != nil {
+			return fmt.Errorf("volume %s: hostPath is refused", v.Name)
+		}
+		if v.Name == ExecdTmpVolume || v.Name == ExecdBinVolume {
+			return fmt.Errorf("volume name %s is reserved", v.Name)
+		}
+	}
+	all := append(append([]corev1.Container{}, s.InitContainers...), s.Containers...)
+	for _, ct := range all {
+		if ct.Name == ExecdContainer || ct.Name == RestoreContainer || ct.Name == ExecdInstallContainer {
+			return fmt.Errorf("container name %s is reserved", ct.Name)
+		}
+		if sc := ct.SecurityContext; sc != nil {
+			if sc.Privileged != nil && *sc.Privileged {
+				return fmt.Errorf("container %s: privileged is refused", ct.Name)
+			}
+			if sc.Capabilities != nil && len(sc.Capabilities.Add) > 0 {
+				return fmt.Errorf("container %s: added capabilities are refused", ct.Name)
+			}
+		}
+	}
+	r.Workload = -1
+	for i, ct := range s.Containers {
+		if ct.Name == r.Container || (r.Container == "" && len(s.Containers) == 1) {
+			r.Workload = i
+		}
+	}
+	if r.Workload < 0 {
+		return fmt.Errorf("no workload container (set container: to one of %s)", names(s.Containers))
+	}
+	w := s.Containers[r.Workload]
+	r.Container = w.Name
+	if r.InWorkload() && len(w.Command) == 0 {
+		return errors.New("execd: workload needs the workload container's command in the template (execd starts it)")
+	}
+	uid, gid := int64(-1), int64(-1)
+	if psc := s.SecurityContext; psc != nil {
+		if psc.RunAsUser != nil {
+			uid = *psc.RunAsUser
+		}
+		if psc.RunAsGroup != nil {
+			gid = *psc.RunAsGroup
+		}
+	}
+	if sc := w.SecurityContext; sc != nil {
+		if sc.RunAsUser != nil {
+			uid = *sc.RunAsUser
+		}
+		if sc.RunAsGroup != nil {
+			gid = *sc.RunAsGroup
+		}
+	}
+	if uid <= 0 {
+		return errors.New("the workload's user must be set (runAsUser, not root): execd runs as it to read the files")
+	}
+	if gid < 0 {
+		gid = uid
+	}
+	r.UID, r.GID = uid, gid
+	if r.Credential != nil {
+		if r.Credential.Env == "" {
+			return errors.New("credential.env is required")
+		}
+		if r.Credential.Container == "" {
+			r.Credential.Container = w.Name
+		}
+		found := false
+		for _, ct := range s.Containers {
+			found = found || ct.Name == r.Credential.Container
+		}
+		if !found {
+			return fmt.Errorf("credential.container %s is not in the template", r.Credential.Container)
+		}
+	}
+	if r.Snapshot != nil {
+		sn := r.Snapshot
+		var vol *corev1.Volume
+		for i := range s.Volumes {
+			if s.Volumes[i].Name == sn.Volume {
+				vol = &s.Volumes[i]
+			}
+		}
+		if vol == nil || vol.EmptyDir == nil {
+			return fmt.Errorf("snapshot.volume %q must be an emptyDir volume of the template", sn.Volume)
+		}
+		for _, m := range w.VolumeMounts {
+			if m.Name == sn.Volume && m.SubPath == "" {
+				r.SnapshotMount = m.MountPath
+			}
+		}
+		if r.SnapshotMount == "" {
+			return fmt.Errorf("snapshot.volume %s is not mounted (whole) in the workload container", sn.Volume)
+		}
+		if len(sn.Include) == 0 {
+			return errors.New("snapshot.include is empty")
+		}
+		for _, p := range append(append([]string{}, sn.Include...), sn.Exclude...) {
+			if err := checkRelPath(p); err != nil {
+				return fmt.Errorf("snapshot: %w", err)
+			}
+		}
+		size := sn.MaxSize
+		if size == "" {
+			size = DefaultSnapshotSize
+		}
+		q, err := resource.ParseQuantity(size)
+		if err != nil || q.Value() <= 0 {
+			return fmt.Errorf("snapshot.max_size %q: not a size", size)
+		}
+		r.MaxBytes = q.Value()
+	}
+	return nil
+}
+
+// checkRelPath accepts a path relative to the snapshot volume: no leading
+// slash, no "..", no quotes or newlines (it reaches a shell as data).
+func checkRelPath(p string) error {
+	switch {
+	case p == "":
+		return errors.New("empty path")
+	case strings.HasPrefix(p, "/"):
+		return fmt.Errorf("%q: paths are relative to the volume", p)
+	case strings.ContainsAny(p, "'\"\\\n\r\t`$"):
+		return fmt.Errorf("%q: quotes, backslashes, $ and control characters are refused", p)
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%q: .. is refused", p)
+		}
+	}
+	return nil
+}
+
+func names(cs []corev1.Container) string {
+	var n []string
+	for _, c := range cs {
+		n = append(n, c.Name)
+	}
+	sort.Strings(n)
+	return strings.Join(n, ", ")
+}
+
+// Namespace returns the named namespace.
+func (c *Config) Namespace(name string) *Namespace {
+	for _, n := range c.Namespaces {
+		if n.Name == name {
+			return n
+		}
+	}
+	return nil
+}
+
+// ClientByKey finds the client holding key.
+func (c *Config) ClientByKey(key string) (string, *Client) {
+	h := sha256.Sum256([]byte(key))
+	for name, cl := range c.Clients {
+		if subtle.ConstantTimeCompare(cl.KeyHash[:], h[:]) == 1 {
+			return name, cl
+		}
+	}
+	return "", nil
+}

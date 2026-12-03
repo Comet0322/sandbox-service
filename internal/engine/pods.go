@@ -1,0 +1,424 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
+	"github.com/Comet0322/sandbox-service/internal/config"
+	"github.com/Comet0322/sandbox-service/internal/kube"
+	"github.com/Comet0322/sandbox-service/internal/secret"
+	"github.com/Comet0322/sandbox-service/internal/store"
+)
+
+var errNoRoom = errors.New("no room for another pod")
+
+// health is each namespace's health as this replica saw it: soft, relearnt
+// by a new replica from one failed pod.
+type health struct {
+	mu  sync.Mutex
+	cfg *config.Config
+	ns  map[string]*nsHealth
+}
+
+type nsHealth struct {
+	failures  int
+	broken    string
+	fullUntil time.Time
+	full      string
+}
+
+// NamespaceHealth is one namespace's health for the admin API.
+type NamespaceHealth struct {
+	Namespace string `json:"namespace"`
+	Healthy   bool   `json:"healthy"`
+	Reason    string `json:"reason,omitempty"`
+	Full      string `json:"full,omitempty"`
+}
+
+func newHealth(cfg *config.Config) *health {
+	h := &health{cfg: cfg, ns: map[string]*nsHealth{}}
+	for _, n := range cfg.Namespaces {
+		h.ns[n.Name] = &nsHealth{}
+	}
+	return h
+}
+
+func (h *health) get(ns string) *nsHealth {
+	if h.ns[ns] == nil {
+		h.ns[ns] = &nsHealth{}
+	}
+	return h.ns[ns]
+}
+
+func (h *health) permanent(ns, why string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := h.get(ns)
+	n.broken, n.fullUntil = why, time.Now().Add(30*time.Second)
+}
+
+func (h *health) failed(ns string, f kube.Failure) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := h.get(ns)
+	n.failures++
+	limit := config.DefaultStartFailures
+	name, _, _ := strings.Cut(ns, "/")
+	if c := h.cfg.Namespace(name); c != nil {
+		limit = c.StartFailures
+	}
+	if f.Kind.Permanent() || n.failures >= limit {
+		n.broken = f.What
+		// A broken namespace is probed again at most every 30 seconds.
+		n.fullUntil = time.Now().Add(30 * time.Second)
+	}
+}
+
+func (h *health) started(ns string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := h.get(ns)
+	n.failures, n.broken = 0, ""
+}
+
+func (h *health) setFull(ns, why string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := h.get(ns)
+	n.fullUntil, n.full = time.Now().Add(30*time.Second), why
+}
+
+// usable reports whether a pod may be created in ns: a broken namespace
+// gets one probe pod at a time.
+func (h *health) usable(ns string, starting int) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := h.get(ns)
+	if time.Now().Before(n.fullUntil) {
+		return false
+	}
+	return n.broken == "" || starting == 0
+}
+
+func (h *health) List() []NamespaceHealth {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []NamespaceHealth
+	names := make([]string, 0, len(h.ns))
+	for n := range h.ns {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		s := h.ns[n]
+		nh := NamespaceHealth{Namespace: n, Healthy: s.broken == "", Reason: s.broken}
+		if time.Now().Before(s.fullUntil) {
+			nh.Full = s.full
+		}
+		out = append(out, nh)
+	}
+	return out
+}
+
+// Unhealthy marks a namespace unusable until a pod starts there.
+func (e *Engine) Unhealthy(ns, why string) { e.health.permanent(ns, why) }
+
+// Health lists the namespaces' health.
+func (e *Engine) Health() []NamespaceHealth { return e.health.List() }
+
+func live(pods []*store.Pod) []*store.Pod {
+	var out []*store.Pod
+	for _, p := range pods {
+		if p.Phase != store.PodDeleting {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// place picks the namespace for a new pod of the runtime.
+func (e *Engine) place(rt *config.Runtime, pods []*store.Pod, skip map[string]bool) (string, error) {
+	var why []string
+	for _, ns := range rt.Namespaces {
+		if skip[ns] {
+			continue
+		}
+		count, starting := 0, 0
+		for _, p := range pods {
+			if p.Namespace == ns {
+				count++
+				if p.Phase == store.PodStarting {
+					starting++
+				}
+			}
+		}
+		if c := e.cfg.Namespace(ns); c != nil && c.SoftCap > 0 && count >= c.SoftCap {
+			why = append(why, ns+": at its soft cap")
+			continue
+		}
+		rtStarting := 0
+		for _, p := range pods {
+			if p.Namespace == ns && p.Runtime == rt.Name && p.Phase == store.PodStarting {
+				rtStarting++
+			}
+		}
+		if !e.health.usable(ns, starting) || !e.health.usable(ns+"/"+rt.Name, rtStarting) {
+			why = append(why, ns+": unhealthy or full")
+			continue
+		}
+		return ns, nil
+	}
+	return "", fmt.Errorf("%w: %s", errNoRoom, strings.Join(why, "; "))
+}
+
+// newPod creates a pod of the runtime, for a sandbox or warm (sandbox "").
+func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string, gen int, restoreSnap, restoreKey string) (*store.Pod, error) {
+	all, err := e.st.Pods(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pods := live(all)
+	n := 0
+	for _, p := range pods {
+		if p.Runtime == rt.Name {
+			n++
+		}
+	}
+	if n >= rt.Max {
+		if sandbox == "" {
+			return nil, errNoRoom
+		}
+		// Give a warm pod's place to the sandbox.
+		var spare *store.Pod
+		for _, p := range pods {
+			if p.Runtime == rt.Name && p.SandboxID == "" {
+				spare = p
+				break
+			}
+		}
+		if spare == nil {
+			return nil, fmt.Errorf("%w: the runtime %s has its %d pods", errNoRoom, rt.Name, rt.Max)
+		}
+		if err := e.deleteSpare(ctx, spare, "room for a sandbox"); err != nil {
+			return nil, err
+		}
+	}
+	restoreURL := ""
+	if restoreKey != "" {
+		if restoreURL, err = e.obj.GetURL(ctx, restoreKey); err != nil {
+			return nil, err
+		}
+	}
+	skip := map[string]bool{}
+	for {
+		ns, err := e.place(rt, pods, skip)
+		if err != nil {
+			return nil, err
+		}
+		p := &store.Pod{Name: e.cfg.Instance + "-" + secret.RandomID(5), Namespace: ns, Runtime: rt.Name, Hash: rt.Hash,
+			SandboxID: sandbox, Generation: gen, RestoreSnapshot: restoreSnap, Phase: store.PodStarting, CreatedAt: time.Now()}
+		if err := e.st.InsertPod(ctx, p); err != nil {
+			return nil, err
+		}
+		pd := e.kc.Render(e.cfg, rt, e.keys, kube.PodSpec{Name: p.Name, Namespace: ns, RestoreURL: restoreURL})
+		err = e.kc.Create(ctx, pd)
+		if err == nil {
+			e.audit("pod created", "pod", p.Name, "namespace", ns, "runtime", rt.Name, "sandbox", sandbox, "restore", restoreKey != "")
+			e.m.PodCreated(rt.Name)
+			return p, nil
+		}
+		_ = e.st.DeletePodRow(ctx, p.Name)
+		f := kube.APIFailure("create pod in "+ns, err)
+		e.m.PodFailure(string(f.Kind))
+		e.log.Warn("pod create refused", "namespace", ns, "kind", f.Kind, "error", f.What)
+		if f.Kind == kube.FailQuota || apierrors.IsTooManyRequests(err) {
+			e.health.setFull(ns, f.What)
+		} else {
+			e.health.failed(ns, f)
+		}
+		if f.Kind == kube.FailAPI {
+			return nil, errors.New(f.What)
+		}
+		skip[ns] = true
+	}
+}
+
+// deleteSpare deletes a pod no sandbox holds; one a sandbox took
+// meanwhile is left alone (errNoRoom).
+func (e *Engine) deleteSpare(ctx context.Context, p *store.Pod, why string) error {
+	ok, err := e.st.TakeSpare(ctx, p.Name, why)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errNoRoom
+	}
+	if err := e.kc.Delete(ctx, p.Namespace, p.Name); err != nil {
+		return errors.New(kube.APIFailure("delete pod "+p.Name, err).What)
+	}
+	e.audit("pod deleted", "pod", p.Name, "namespace", p.Namespace, "why", why)
+	return nil
+}
+
+// topUpWarm keeps each runtime's warm pool full and fresh.
+func (e *Engine) topUpWarm(ctx context.Context) error {
+	names := make([]string, 0, len(e.cfg.Runtimes))
+	for n := range e.cfg.Runtimes {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		rt := e.cfg.Runtimes[name]
+		_, err := e.st.WithRuntimeLock(ctx, name, func() error {
+			all, err := e.st.Pods(ctx)
+			if err != nil {
+				return err
+			}
+			fresh := 0
+			for _, p := range live(all) {
+				if p.Runtime != name || p.SandboxID != "" {
+					continue
+				}
+				stale := p.Hash != rt.Hash || (p.Phase == store.PodReady && time.Since(p.CreatedAt) > rt.WarmMaxAgeOr())
+				if stale {
+					_ = e.deleteSpare(ctx, p, "warm pod replaced")
+					continue
+				}
+				fresh++
+			}
+			for i := fresh; i < rt.WarmCount(); i++ {
+				if _, err := e.newPod(ctx, rt, "", 0, "", ""); err != nil {
+					if !errors.Is(err, errNoRoom) {
+						return err
+					}
+					break
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reconcilePods follows every pod against Kubernetes: starting pods become
+// ready or fail, bound pods that are gone fail their sandbox, deleted pods
+// are forgotten, and pods nobody records are deleted.
+func (e *Engine) reconcilePods(ctx context.Context) error {
+	rows, err := e.st.Pods(ctx)
+	if err != nil {
+		return err
+	}
+	known := map[string]bool{}
+	for _, p := range rows {
+		known[p.Name] = true
+		e.reconcilePod(ctx, p)
+	}
+	for _, kp := range e.kc.List() {
+		if known[kp.Name] || time.Since(kp.CreationTimestamp.Time) < orphanGrace || kp.DeletionTimestamp != nil {
+			continue
+		}
+		if p, err := e.st.GetPod(ctx, kp.Name); err == nil && p != nil {
+			continue
+		}
+		e.audit("orphan pod deleted", "pod", kp.Name, "namespace", kp.Namespace)
+		_ = e.kc.Delete(ctx, kp.Namespace, kp.Name)
+	}
+	return nil
+}
+
+func (e *Engine) reconcilePod(ctx context.Context, p *store.Pod) {
+	kp := e.kc.Get(p.Namespace, p.Name)
+	age := time.Since(p.CreatedAt)
+	rt := e.runtime(p.Runtime)
+	fail := func(f kube.Failure) {
+		// A pod that does not start says more about its runtime's template
+		// than about the namespace: count it for the pair.
+		e.health.failed(p.Namespace+"/"+p.Runtime, f)
+		e.m.PodFailure(string(f.Kind))
+		e.log.Warn("pod failed to start", "pod", p.Name, "namespace", p.Namespace, "kind", f.Kind, "what", f.What)
+		_ = e.deletePod(ctx, p.Namespace, p.Name, f.What)
+		e.Nudge()
+	}
+	switch p.Phase {
+	case store.PodDeleting:
+		if kp == nil {
+			_ = e.st.DeletePodRow(ctx, p.Name)
+		} else if kp.DeletionTimestamp == nil {
+			_ = e.kc.Delete(ctx, p.Namespace, p.Name)
+		}
+	case store.PodStarting:
+		switch {
+		case kp == nil:
+			if age > 30*time.Second {
+				fail(kube.Failure{Kind: kube.FailDeleted, What: "the pod disappeared before it started"})
+			}
+		default:
+			if f, gone := kube.Gone(kp, false); gone {
+				fail(f)
+				return
+			}
+			if f, blocked := kube.StartBlocked(kp); blocked {
+				fail(f)
+				return
+			}
+			if kube.Ready(kp) {
+				if rt != nil && e.ex.Ping(ctx, e.serviceBase(rt, kp.Status.PodIP)) == nil &&
+					(!rt.InWorkload() || e.ex.Ping(ctx, e.clientBase(kp.Status.PodIP)) == nil) {
+					_ = e.st.PodReady(ctx, p.Name, kp.Status.PodIP)
+					e.health.started(p.Namespace)
+					e.health.started(p.Namespace + "/" + p.Runtime)
+					e.m.PodReady(p.Runtime, age)
+					e.Nudge()
+				}
+				return
+			}
+			if rt != nil && age > rt.StartTimeoutOr() {
+				fail(kube.StartTimedOut(kp, rt.StartTimeoutOr().String()))
+			}
+		}
+	case store.PodReady, store.PodBound:
+		var f kube.Failure
+		gone := kp == nil
+		if gone {
+			f = kube.Failure{Kind: kube.FailDeleted, What: "the pod was deleted"}
+		} else {
+			f, gone = kube.Gone(kp, false)
+		}
+		if gone {
+			e.m.PodFailure(string(f.Kind))
+			if p.SandboxID != "" {
+				if ok, _ := e.st.FailRunning(ctx, p.SandboxID, p.Generation, ReasonPodLost, f.What); ok {
+					e.audit("sandbox failed", "sandbox", p.SandboxID, "pod", p.Name, "reason", f.What)
+				}
+			}
+			_ = e.deletePod(ctx, p.Namespace, p.Name, f.What)
+			e.Nudge()
+			return
+		}
+		if p.SandboxID != "" && age > orphanGrace {
+			sb, err := e.st.GetSandbox(ctx, p.SandboxID, "")
+			if errors.Is(err, store.ErrNotFound) || (err == nil && sb.Pod != p.Name && !inFlight(sb.State)) {
+				_ = e.deletePod(ctx, p.Namespace, p.Name, "no sandbox uses it")
+			}
+		}
+	}
+}
+
+func inFlight(state string) bool {
+	for _, s := range store.Transitional {
+		if s == state {
+			return true
+		}
+	}
+	return false
+}

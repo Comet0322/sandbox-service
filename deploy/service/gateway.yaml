@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sandbox-gateway
+  labels: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: gateway}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: gateway}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: gateway}
+    spec:
+      serviceAccountName: sandbox-gateway
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: gateway
+          image: sandbox-service:0.1.0
+          args: ["-role", "gateway", "-config", "/etc/sandbox-service/config.yaml"]
+          ports:
+            - {name: gateway, containerPort: 8081}
+            - {name: admin, containerPort: 9090}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/sandbox-service, readOnly: true}
+            - {name: secrets, mountPath: /etc/sandbox-service-secrets, readOnly: true}
+          readinessProbe:
+            httpGet: {path: /readyz, port: admin}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: admin}
+            periodSeconds: 10
+            failureThreshold: 6
+      volumes:
+        - name: config
+          configMap: {name: sandbox-service-config}
+        - name: secrets
+          secret: {secretName: sandbox-service-secrets, defaultMode: 0440}

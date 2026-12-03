@@ -1,0 +1,65 @@
+instance: dev
+# Clients reach the gateway through the port-forward e2e.sh opens.
+gateway_host: 127.0.0.1:18091
+database: {url_file: /etc/sandbox-service-secrets/database-url}
+secrets:
+  master_key_file: /etc/sandbox-service-secrets/master-key
+  payload_key_file: /etc/sandbox-service-secrets/payload-key
+object_store:
+  endpoint: minio.sandbox-system.svc:9000
+  bucket: sandboxes
+  access_key_file: /etc/sandbox-service-secrets/s3-access-key
+  secret_key_file: /etc/sandbox-service-secrets/s3-secret-key
+execd: {image: sandbox-execd:dev, image_pull_policy: Never}
+namespaces:
+  # sbx-c has no RoleBinding: every create there is refused, so it shows as
+  # unhealthy and placement skips it.
+  - {name: sbx-c}
+  - {name: sbx-a, soft_cap: 4, owner: deployment/sandbox-pods}
+  - {name: sbx-b, owner: deployment/sandbox-pods}
+clients:
+  e2e: {key_file: /etc/sandbox-service-secrets/client-e2e, runtimes: [generic, generic-cold], default_runtime: generic}
+  e2e-other: {key_file: /etc/sandbox-service-secrets/client-e2e-other, runtimes: [generic]}
+  oma: {key_file: /etc/sandbox-service-secrets/client-oma, runtimes: [oma]}
+  manager: {key_file: /etc/sandbox-service-secrets/client-manager, runtimes: [multica], default_runtime: multica}
+runtimes:
+  generic:
+    template: generic-pod.yaml
+    namespaces: [sbx-c, sbx-a, sbx-b]
+    warm: 2
+    max: 10
+    start_timeout: 2m
+    ports: ["8000"]
+    credential: {env: SANDBOX_CREDENTIAL}
+    expiry: {default: 1h, max: 24h}
+    paused_ttl: 1h
+    snapshot: {volume: home, include: ["."], exclude: [tmp, "**/cache"], max_size: 512Mi, retain: 1h}
+  generic-cold:
+    template: generic-pod.yaml
+    namespaces: [sbx-b]
+    warm: 0
+    max: 3
+    snapshot: {volume: home, include: ["."], max_size: 512Mi}
+  oma:
+    template: oma-pod.yaml
+    execd: workload
+    namespaces: [sbx-b]
+    warm: 1
+    max: 4
+    ports: ["45000-64999"]
+    expiry: {default: 2h, max: 24h}
+    snapshot: {volume: work, include: ["."], max_size: 1Gi, retain: 2h}
+  multica:
+    template: multica-pod.yaml
+    execd: workload
+    start: on_bind
+    namespaces: [sbx-a, sbx-b]
+    warm: 1
+    max: 6
+    start_timeout: 2m
+    expiry: {default: 24h, max: 48h}
+    snapshot:
+      volume: home
+      include: [workspaces, .claude, .cache]
+      exclude: [.multica, tmp, .claude/skills]
+      max_size: 1Gi

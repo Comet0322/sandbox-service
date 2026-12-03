@@ -1,0 +1,19 @@
+# For OMA's OpenSandbox adapter: Node.js, sh and tail; commands run in /workspace;
+# the adapter keeps its platform files under /oma, which a non-root user can
+# create only on a volume.
+apiVersion: v1
+kind: Pod
+spec:
+  securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, seccompProfile: {type: RuntimeDefault}}
+  containers:
+    - name: workspace
+      image: registry.example.internal/oma-workspace:v1 # PLACEHOLDER: Node.js, sh and tail
+      imagePullPolicy: IfNotPresent
+      command: ["tail", "-f", "/dev/null"]
+      workingDir: /workspace
+      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+      resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 1Gi}}
+      volumeMounts: [{name: work, mountPath: /workspace}, {name: oma, mountPath: /oma}]
+  volumes:
+    - {name: work, emptyDir: {sizeLimit: 2Gi}}
+    - {name: oma, emptyDir: {sizeLimit: 1Gi}}

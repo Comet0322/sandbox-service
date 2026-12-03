@@ -1,0 +1,48 @@
+# The Multica runtime: the stock daemon (sandbox-manager's pod image). The
+# service adds the name, labels, owner, execd sidecar and the credential
+# (SANDBOX_POD_TOKEN, which the entrypoint writes into the daemon's config).
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app.kubernetes.io/name: sandbox-pod
+    # If the namespace injects Istio and egress should bypass it:
+    # sidecar.istio.io/inject: "false"
+spec:
+  hostname: sandbox
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  terminationGracePeriodSeconds: 10
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    runAsGroup: 2000
+    fsGroup: 2000
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: daemon
+      image: registry.example.internal/multica-sandbox-pod:v1 # PLACEHOLDER
+      imagePullPolicy: IfNotPresent
+      command: ["tini", "--", "multica-pod-entrypoint-kube"]
+      env:
+        - name: SANDBOX_MANAGER_URL
+          value: "http://sandbox-manager.multica.svc.cluster.local:8080" # PLACEHOLDER: full name across namespaces
+      resources:
+        requests: {cpu: 500m, memory: 1Gi}
+        limits: {memory: 4Gi, ephemeral-storage: 12Gi}
+      livenessProbe:
+        exec:
+          command: ["curl", "-fsS", "-o", "/dev/null", "--max-time", "4", "http://127.0.0.1:19514/health"]
+        initialDelaySeconds: 30
+        periodSeconds: 15
+        timeoutSeconds: 5
+        failureThreshold: 4
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: ["ALL"]}
+      volumeMounts:
+        - {name: home, mountPath: /home/pod}
+  volumes:
+    - name: home
+      emptyDir: {sizeLimit: 10Gi}

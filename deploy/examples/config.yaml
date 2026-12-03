@@ -1,0 +1,95 @@
+# Example configuration for a real cluster. Copy it into your overlay and
+# replace every PLACEHOLDER. Relative paths are relative to this file's
+# directory (the ConfigMap's mount); secrets come from the Secret mounted at
+# /etc/sandbox-service-secrets.
+
+# Labels every pod: two deployments sharing a namespace never touch each
+# other's pods. Lowercase letters, digits and dashes.
+instance: prod
+
+# How clients reach the gateway, host[:port] without a scheme. Endpoints the
+# API returns point here.
+gateway_host: sandbox-gateway.sandbox-system.svc.cluster.local:8081 # PLACEHOLDER
+
+database:
+  url_file: /etc/sandbox-service-secrets/database-url        # postgres://user:pass@host:5432/db
+secrets:
+  master_key_file: /etc/sandbox-service-secrets/master-key   # 32+ random bytes; shared by every replica
+  payload_key_file: /etc/sandbox-service-secrets/payload-key # 32+ random bytes; encrypts create env at rest
+
+object_store:
+  endpoint: minio.example.internal:9000   # PLACEHOLDER: as the service reaches it
+  presign_endpoint: ""                    # as sandbox pods reach it, when different
+  secure: false                           # true for https
+  bucket: sandbox-snapshots               # PLACEHOLDER; created when missing and the keys may
+  prefix: ""
+  access_key_file: /etc/sandbox-service-secrets/s3-access-key
+  secret_key_file: /etc/sandbox-service-secrets/s3-secret-key
+  presign_ttl: 10m
+
+execd:
+  image: registry.example.internal/sandbox-execd:v1 # PLACEHOLDER: built from Dockerfile.execd
+  image_pull_policy: IfNotPresent
+
+# Placement order: fill the first, then the next. Each needs the bundle from
+# deploy/namespace/render.sh.
+namespaces:
+  - {name: team-a-sandboxes, soft_cap: 40, owner: deployment/sandbox-pods} # PLACEHOLDER
+  - {name: team-b-sandboxes, soft_cap: 20, owner: deployment/sandbox-pods} # PLACEHOLDER
+
+# One entry per caller; each key file holds that client's API key.
+clients:
+  sandbox-manager: {key_file: /etc/sandbox-service-secrets/client-manager, runtimes: [multica-clean, multica-pool]}
+  oma:             {key_file: /etc/sandbox-service-secrets/client-oma, runtimes: [oma], default_runtime: oma}
+
+runtimes:
+  # Multica tasks: the stock daemon in the pod; execd beside it only for
+  # snapshots. The manager authenticates the daemon with the credential.
+  multica-clean:
+    template: multica-pod.yaml
+    namespaces: [team-a-sandboxes, team-b-sandboxes]
+    warm: 2
+    max: 60
+    start_timeout: 3m
+    credential: {container: daemon, env: SANDBOX_POD_TOKEN}
+    expiry: {default: 24h, max: 168h}
+    paused_ttl: 12h
+    snapshot:
+      volume: home
+      include: [workspaces, .claude, .cache, .config]
+      # .multica holds the daemon's token; tmp is scratch; skills come with
+      # the image.
+      exclude: [.multica, tmp, .claude/skills, "**/node_modules"]
+      max_size: 2Gi
+      retain: 12h
+  # The same pods for pool tasks; the manager decides who shares a pod.
+  multica-pool:
+    template: multica-pod.yaml
+    namespaces: [team-a-sandboxes, team-b-sandboxes]
+    warm: 1
+    max: 40
+    start_timeout: 3m
+    credential: {container: daemon, env: SANDBOX_POD_TOKEN}
+    expiry: {default: 24h, max: 168h}
+    paused_ttl: 12h
+    snapshot:
+      volume: home
+      include: [workspaces, .claude, .cache, .config]
+      exclude: [.multica, tmp, .claude/skills, "**/node_modules"]
+      max_size: 2Gi
+      retain: 12h
+
+  # OMA sessions: the harness runs outside and calls execd, which runs in
+  # the workspace container (execd: workload).
+  oma:
+    template: oma-pod.yaml
+    execd: workload
+    namespaces: [team-b-sandboxes]
+    warm: 2
+    max: 40
+    ports: ["45000-64999"]   # the adapter's stdio relays for harness-in-sandbox
+    expiry: {default: 2h, max: 24h}
+    paused_ttl: 12h
+    snapshot: {volume: work, include: ["."], max_size: 2Gi, retain: 12h}
+    # Default for creates that send no idlePolicy (OMA pauses on its own too).
+    idle_policy: {idle_timeout: 30m, on_idle: pause, wake_on_access: true}

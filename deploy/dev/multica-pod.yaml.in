@@ -1,0 +1,31 @@
+# The Multica runtime for the kind environment: sandbox-manager's fake-agent
+# pod image. The daemon starts when the manager's create binds the pod, with
+# the pod token from the create's env; the manager runs on the host
+# (sandbox-manager's e2e), reached at the kind network's gateway.
+apiVersion: v1
+kind: Pod
+spec:
+  hostname: sandbox
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  terminationGracePeriodSeconds: 10
+  securityContext: {runAsNonRoot: true, runAsUser: 1001, runAsGroup: 2000, fsGroup: 2000, seccompProfile: {type: RuntimeDefault}}
+  containers:
+    - name: daemon
+      image: multica-sandbox-pod:kube-fake
+      imagePullPolicy: Never
+      command: ["tini", "--", "multica-pod-entrypoint-kube"]
+      env:
+        - {name: SANDBOX_MANAGER_URL, value: "http://MANAGER_HOST:8796"}
+      resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 1Gi}}
+      # Passes until the daemon starts (no config yet), then checks it.
+      livenessProbe:
+        exec:
+          command: ["sh", "-c", "[ ! -s /home/pod/.multica/config.json ] || curl -fsS -o /dev/null --max-time 4 http://127.0.0.1:19514/health"]
+        initialDelaySeconds: 30
+        periodSeconds: 15
+        failureThreshold: 4
+      securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+      volumeMounts: [{name: home, mountPath: /home/pod}]
+  volumes:
+    - {name: home, emptyDir: {sizeLimit: 5Gi}}

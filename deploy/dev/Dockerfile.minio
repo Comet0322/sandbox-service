@@ -1,0 +1,10 @@
+# MinIO no longer publishes server images; the kind environment builds one
+# from source (AGPL-3.0; for local testing only).
+FROM golang:1.27.4 AS build
+ARG MINIO_VERSION=RELEASE.2025-04-22T22-12-26Z
+RUN CGO_ENABLED=0 GOFLAGS=-mod=mod GOBIN=/out go install github.com/minio/minio@${MINIO_VERSION}
+
+FROM alpine:3.22
+COPY --from=build /out/minio /usr/local/bin/minio
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/minio"]

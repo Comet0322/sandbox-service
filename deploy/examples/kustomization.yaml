@@ -1,0 +1,12 @@
+# Example overlay: copy into your deployment repository next to config.yaml
+# and the runtime templates.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: sandbox-system # PLACEHOLDER
+resources:
+  - https://github.com/Comet0322/sandbox-service//deploy/service?ref=main # or a local copy
+images:
+  - {name: sandbox-service, newName: registry.example.internal/sandbox-service, newTag: v1} # PLACEHOLDER
+configMapGenerator:
+  - name: sandbox-service-config
+    files: [config.yaml, multica-pod.yaml, oma-pod.yaml]

@@ -1,0 +1,21 @@
+# The kind environment: the service with two replicas of each role, its own
+# Postgres and MinIO, and the runtimes the end-to-end tests use.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: sandbox-system
+resources:
+  - ../service
+  - postgres.yaml
+  - minio.yaml
+  - nodeport.yaml
+images:
+  - {name: sandbox-service, newName: sandbox-service, newTag: dev}
+configMapGenerator:
+  - name: sandbox-service-config
+    files: [config.yaml, generic-pod.yaml, oma-pod.yaml, multica-pod.yaml]
+patches:
+  - target: {kind: Deployment, name: sandbox-(service|gateway)}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never

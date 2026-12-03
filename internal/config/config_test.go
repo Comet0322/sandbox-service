@@ -1,0 +1,150 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"sigs.k8s.io/yaml"
+)
+
+const goodTemplate = `apiVersion: v1
+kind: Pod
+spec:
+  securityContext: {runAsNonRoot: true, runAsUser: 1001, runAsGroup: 2000, fsGroup: 2000}
+  containers:
+    - name: work
+      image: example/work:1
+      command: ["tail", "-f", "/dev/null"]
+      volumeMounts: [{name: home, mountPath: /home/pod}]
+  volumes:
+    - name: home
+      emptyDir: {}
+`
+
+func setup(t *testing.T, template, runtime string) string {
+	t.Helper()
+	dir := t.TempDir()
+	w := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w("db", "postgres://x")
+	w("master", strings.Repeat("m", 40))
+	w("payload", strings.Repeat("p", 40))
+	w("ak", "access")
+	w("sk", "secret")
+	w("key-a", "client-a-key-0123456789")
+	w("pod.yaml", template)
+	w("config.yaml", `instance: test
+gateway_host: gw.example:8081
+database: {url_file: db}
+secrets: {master_key_file: master, payload_key_file: payload}
+object_store: {endpoint: minio:9000, bucket: snaps, access_key_file: ak, secret_key_file: sk}
+execd: {image: example/execd:1}
+namespaces: [{name: a}, {name: b, soft_cap: 2, owner: deployment/anchor}]
+clients:
+  a: {key_file: key-a, runtimes: [r1]}
+runtimes:
+  r1:
+`+runtime)
+	return filepath.Join(dir, "config.yaml")
+}
+
+func TestLoad(t *testing.T) {
+	c, err := Load(setup(t, goodTemplate, `    template: pod.yaml
+    namespaces: [a, b]
+    ports: ["3000", "45000-45010"]
+    credential: {env: TOKEN}
+    snapshot: {volume: home, include: [workspaces, .claude], exclude: [.multica, "**/node_modules"], max_size: 1Gi}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := c.Runtimes["r1"]
+	if r.UID != 1001 || r.GID != 2000 || r.SnapshotMount != "/home/pod" || r.MaxBytes != 1<<30 {
+		t.Fatalf("runtime %+v", r)
+	}
+	if !r.HasPort(45005, 44772) || !r.HasPort(44772, 44772) || r.HasPort(8080, 44772) {
+		t.Fatal("ports")
+	}
+	if c.Clients["a"].DefaultRuntime != "r1" {
+		t.Fatal("default runtime")
+	}
+	if name, cl := c.ClientByKey("client-a-key-0123456789"); name != "a" || cl == nil {
+		t.Fatal("client by key")
+	}
+	if _, cl := c.ClientByKey("wrong"); cl != nil {
+		t.Fatal("wrong key accepted")
+	}
+	if r.Image() != "example/work:1" || strings.Join(r.Entrypoint(), " ") != "tail -f /dev/null" {
+		t.Fatal("image or entrypoint")
+	}
+}
+
+func TestLoadRefuses(t *testing.T) {
+	cases := map[string]struct{ template, runtime, want string }{
+		"hostPath": {strings.Replace(goodTemplate, "emptyDir: {}", "hostPath: {path: /x}", 1), "    template: pod.yaml\n    namespaces: [a]\n", "hostPath"},
+		"privileged": {strings.Replace(goodTemplate, "      image: example/work:1\n", "      image: example/work:1\n      securityContext: {privileged: true}\n", 1),
+			"    template: pod.yaml\n    namespaces: [a]\n", "privileged"},
+		"no user":               {strings.Replace(goodTemplate, "runAsUser: 1001, ", "", 1), "    template: pod.yaml\n    namespaces: [a]\n", "runAsUser"},
+		"reserved name":         {strings.Replace(goodTemplate, "name: work", "name: execd", 1), "    template: pod.yaml\n    namespaces: [a]\n", "reserved"},
+		"unknown namespace":     {goodTemplate, "    template: pod.yaml\n    namespaces: [z]\n", "not among"},
+		"snapshot not emptyDir": {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    snapshot: {volume: other, include: [x]}\n", "emptyDir"},
+		"dotdot":                {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    snapshot: {volume: home, include: [../etc]}\n", ".."},
+		"quote":                 {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    snapshot: {volume: home, include: [\"a'b\"]}\n", "quotes"},
+		"port covers execd":     {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    ports: [\"44000-45000\"]\n", "execd"},
+		"warm over max":         {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    warm: 5\n    max: 2\n", "warm"},
+		"typo":                  {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    wram: 1\n", "unknown field"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Load(setup(t, c.template, c.runtime))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want it to mention %q", err, c.want)
+			}
+		})
+	}
+}
+
+// TestExamples parses the shipped examples and checks every runtime in them.
+func TestExamples(t *testing.T) {
+	for _, dir := range []string{"../../deploy/examples", "../../deploy/dev"} {
+		raw, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c Config
+		if err := yaml.UnmarshalStrict(raw, &c); err != nil {
+			t.Fatalf("%s: %v", dir, err)
+		}
+		c.dir = dir
+		if c.Execd.Port == 0 {
+			c.Execd.Port = DefaultExecdPort
+		}
+		ns := map[string]bool{}
+		for _, n := range c.Namespaces {
+			ns[n.Name] = true
+		}
+		for name, r := range c.Runtimes {
+			r.Name = name
+			if _, err := os.Stat(c.path(r.Template)); err != nil && strings.HasSuffix(dir, "dev") {
+				// Generated by up.sh from its .in file.
+				raw, _ := os.ReadFile(c.path(r.Template) + ".in")
+				tmp := filepath.Join(t.TempDir(), r.Template)
+				_ = os.WriteFile(tmp, raw, 0o600)
+				r.Template = tmp
+			}
+			if err := c.loadRuntime(r, ns); err != nil {
+				t.Fatalf("%s: runtime %s: %v", dir, name, err)
+			}
+		}
+		if dir == "../../deploy/examples" {
+			if p := c.Runtimes["multica-pool"]; p == nil || p.WarmCount() != 1 || p.Credential == nil || p.Snapshot == nil {
+				t.Fatalf("multica-pool: %+v", p)
+			}
+		}
+	}
+}

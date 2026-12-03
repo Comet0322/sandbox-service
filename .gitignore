@@ -1,0 +1,6 @@
+# Claude Code: the project skills are committed; agent worktrees and personal settings stay local.
+/.claude/worktrees/
+/.claude/settings.local.json
+/bin/
+/deploy/dev/.state/
+/deploy/dev/multica-pod.yaml

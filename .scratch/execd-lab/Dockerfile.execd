@@ -1,0 +1,5 @@
+FROM alpine:3.22
+RUN apk add --no-cache curl tar zstd
+COPY execd /usr/local/bin/execd
+USER 1001:2000
+ENTRYPOINT ["/usr/local/bin/execd"]

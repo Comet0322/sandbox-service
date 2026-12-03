@@ -1,0 +1,13 @@
+# The sandbox service's own objects, in its namespace. An overlay sets the
+# namespace, the images, the config ConfigMap (config.yaml and the runtime
+# templates) and the Secret sandbox-service-secrets (see docs/DEPLOYMENT.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - serviceaccount.yaml
+  - control.yaml
+  - gateway.yaml
+  - services.yaml
+labels:
+  - pairs: {app.kubernetes.io/part-of: sandbox-service}
+    includeSelectors: false

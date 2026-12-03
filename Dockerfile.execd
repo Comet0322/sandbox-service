@@ -1,0 +1,19 @@
+# OpenSandbox's execd, unmodified, built from a pinned commit, in a small
+# image with the tools the service's snapshot and restore scripts use (GNU
+# tar with zstd, curl). Bump OPENSANDBOX_COMMIT deliberately and scan the
+# result before use.
+ARG OPENSANDBOX_COMMIT=cc347f369d2161f7e7cdd88447ef179014a4046f
+
+FROM golang:1.27.4 AS build
+ARG OPENSANDBOX_COMMIT
+WORKDIR /src
+RUN git init -q . && git remote add origin https://github.com/alibaba/OpenSandbox.git \
+	&& git fetch -q --depth 1 origin "$OPENSANDBOX_COMMIT" && git checkout -q FETCH_HEAD
+WORKDIR /src/components/execd
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/execd .
+
+FROM alpine:3.22
+RUN apk add --no-cache curl tar zstd
+COPY --from=build /out/execd /usr/local/bin/execd
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/execd"]

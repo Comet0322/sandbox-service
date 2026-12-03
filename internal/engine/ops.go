@@ -1,0 +1,394 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/Comet0322/sandbox-service/internal/config"
+	"github.com/Comet0322/sandbox-service/internal/execd"
+	"github.com/Comet0322/sandbox-service/internal/kube"
+	"github.com/Comet0322/sandbox-service/internal/secret"
+	"github.com/Comet0322/sandbox-service/internal/store"
+)
+
+// Machine-readable reasons, on the sandbox's status.
+const (
+	ReasonExpired       = "EXPIRED"
+	ReasonPausedTooLong = "PAUSED_TTL"
+	ReasonIdle          = "IDLE"
+	ReasonPodLost       = "POD_LOST"
+	ReasonStartFailed   = "START_FAILED"
+	ReasonRestoreFailed = "RESTORE_FAILED"
+	ReasonPauseFailed   = "PAUSE_FAILED"
+	ReasonPauseAborted  = "PAUSE_CANCELLED"
+	ReasonNoCapacity    = "NO_CAPACITY"
+	ReasonDeleted       = "DELETED"
+	ReasonRuntimeGone   = "RUNTIME_REMOVED"
+)
+
+// work takes one sandbox in flight as far as it goes.
+func (e *Engine) work(parent context.Context, sb *store.Sandbox) {
+	ctx, cancel := e.keepLease(parent, sb.ID, sb.Lease)
+	defer cancel()
+	start := time.Now()
+	rt := e.runtime(sb.Runtime)
+	var err error
+	switch {
+	case rt == nil && sb.State != store.Stopping:
+		sb.State, sb.Reason, sb.Message = store.Failed, ReasonRuntimeGone, "the runtime "+sb.Runtime+" is no longer configured"
+		err = e.st.SaveOp(ctx, sb, sb.Lease, true)
+	case sb.State == store.Pending:
+		err = e.start(ctx, sb, rt, false)
+	case sb.State == store.Resuming:
+		err = e.start(ctx, sb, rt, true)
+	case sb.State == store.Pausing:
+		err = e.pause(ctx, sb, rt)
+	case sb.State == store.Stopping:
+		err = e.stop(ctx, sb)
+	}
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, store.ErrLostLease) {
+		e.log.Warn("operation failed; another attempt follows", "sandbox", sb.ID, "state", sb.State, "error", err.Error())
+	}
+	e.m.ObserveOp(sb.State, time.Since(start))
+}
+
+// start brings a Pending or Resuming sandbox to Running in a pod: a warm
+// one when it has nothing to restore, else a new one that unpacks the
+// snapshot first.
+func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtime, resume bool) error {
+	gen := sb.Generation + 1
+	if sb.Pod != "" {
+		// A previous attempt chose a pod: carry on with it.
+		gen = sb.Generation
+	}
+	restoreKey := ""
+	if sb.RestoreSnapshot != "" {
+		sn, err := e.st.GetSnapshot(ctx, sb.RestoreSnapshot, "")
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if err != nil || sn.State != store.SnapReady {
+			return e.giveUp(ctx, sb, resume, ReasonRestoreFailed, "the snapshot to restore is not available")
+		}
+		restoreKey = sn.ObjectKey
+	}
+	deadline := time.Now().Add(rt.StartTimeoutOr() + 30*time.Second)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if sb.Pod == "" {
+			var p *store.Pod
+			var err error
+			if restoreKey == "" {
+				p, err = e.st.ClaimWarmPod(ctx, rt.Name, rt.Hash, sb.ID, gen)
+				if err != nil {
+					return err
+				}
+			}
+			if p == nil {
+				p, err = e.newPod(ctx, rt, sb.ID, gen, sb.RestoreSnapshot, restoreKey)
+				if errors.Is(err, errNoRoom) {
+					if time.Now().After(deadline) {
+						return e.giveUp(ctx, sb, resume, ReasonNoCapacity, err.Error())
+					}
+					if err := sleep(ctx, 2*time.Second); err != nil {
+						return err
+					}
+					continue
+				}
+				if err != nil {
+					return err
+				}
+			}
+			sb.Pod, sb.Namespace, sb.PodIP, sb.Generation = p.Name, p.Namespace, p.IP, gen
+			if err := e.st.SaveOp(ctx, sb, sb.Lease, false); err != nil {
+				return err
+			}
+			e.audit("pod assigned", "sandbox", sb.ID, "pod", p.Name, "namespace", p.Namespace, "generation", gen, "restore", restoreKey != "")
+		}
+		p, err := e.st.GetPod(ctx, sb.Pod)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && p.Phase == store.PodDeleting) {
+			// The pod failed to start; the reconciler deleted it.
+			why := "the pod failed"
+			if p != nil && p.Reason != "" {
+				why = p.Reason
+			}
+			sb.Attempts++
+			sb.Pod, sb.Namespace, sb.PodIP = "", "", ""
+			if sb.Attempts >= maxAttempts {
+				return e.giveUp(ctx, sb, resume, ReasonStartFailed, why)
+			}
+			if err := e.st.SaveOp(ctx, sb, sb.Lease, false); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if p.IP == "" || p.Phase == store.PodStarting {
+			if err := sleep(ctx, 500*time.Millisecond); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := e.bind(ctx, sb, p); err != nil {
+			e.log.Warn("bind failed", "sandbox", sb.ID, "pod", p.Name, "error", err.Error())
+			if time.Now().After(deadline) {
+				_ = e.deletePod(ctx, p.Namespace, p.Name, "bind failed")
+				sb.Attempts++
+				sb.Pod, sb.Namespace, sb.PodIP = "", "", ""
+				if sb.Attempts >= maxAttempts {
+					return e.giveUp(ctx, sb, resume, ReasonStartFailed, "execd could not be bound: "+err.Error())
+				}
+				deadline = time.Now().Add(rt.StartTimeoutOr())
+			}
+			if err := sleep(ctx, time.Second); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := e.st.BindPod(ctx, p.Name); err != nil {
+			return err
+		}
+		sb.State, sb.Reason, sb.Message = store.Running, "", ""
+		sb.PodIP, sb.Attempts, sb.PausedAt = p.IP, 0, nil
+		// What was restored is no longer needed by this sandbox: a pause
+		// snapshot goes (the orphan sweep deletes it), a client snapshot
+		// stays the client's.
+		sb.RestoreSnapshot = ""
+		if err := e.st.SaveOp(ctx, sb, sb.Lease, true); err != nil {
+			return err
+		}
+		e.audit("sandbox running", "sandbox", sb.ID, "pod", p.Name, "generation", sb.Generation, "resumed", resume)
+		e.m.Started(rt.Name, resume, time.Since(sb.TransitionAt))
+		return nil
+	}
+}
+
+// giveUp ends a start that cannot succeed: a create fails, a resume goes
+// back to Paused with the reason so it may be tried again.
+func (e *Engine) giveUp(ctx context.Context, sb *store.Sandbox, resume bool, reason, msg string) error {
+	if sb.Pod != "" {
+		_ = e.deletePod(ctx, sb.Namespace, sb.Pod, msg)
+	}
+	sb.Pod, sb.Namespace, sb.PodIP, sb.Attempts = "", "", "", 0
+	sb.Reason, sb.Message = reason, msg
+	// Generations only grow: each pod a sandbox ever had has its own.
+	if resume {
+		sb.State = store.Paused
+	} else {
+		sb.State = store.Failed
+	}
+	e.audit("start given up", "sandbox", sb.ID, "reason", reason, "message", msg)
+	return e.st.SaveOp(ctx, sb, sb.Lease, true)
+}
+
+// bind gives the pod's execd to the sandbox: its ID, generation, the hash
+// of the incarnation's token, and the create's env.
+func (e *Engine) bind(ctx context.Context, sb *store.Sandbox, p *store.Pod) error {
+	env := map[string]string{}
+	if len(sb.EnvSealed) > 0 {
+		raw, err := e.keys.Open(sb.EnvSealed, sb.ID)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return err
+		}
+	}
+	ticket := e.keys.Execd(sb.ID, sb.Generation)
+	b := execd.Binding{SandboxID: sb.ID, Generation: uint64(sb.Generation), AccessTicketHash: secret.Hash(ticket), Envs: env}
+	rt := e.runtime(sb.Runtime)
+	bases := []string{e.serviceBase(rt, p.IP)}
+	if rt.InWorkload() {
+		bases = append(bases, e.clientBase(p.IP))
+	}
+	for i, base := range bases {
+		first := b
+		if i == 1 && rt.Start == "on_bind" {
+			// The workload's execd starts the workload now, with the env.
+			first.EntrypointPolicy = "restart"
+		}
+		err := e.ex.Bind(ctx, base, e.keys.Bootstrap(p.Name), first)
+		if errors.Is(err, execd.ErrUnauthorized) {
+			// Bound by an earlier attempt, which started the workload: bind
+			// again with its own token, leaving the workload running.
+			err = e.ex.Bind(ctx, base, ticket, b)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pause snapshots a running sandbox and deletes its pod. Every step may be
+// repeated by another replica after a crash: a ready snapshot taken since
+// the pause began is used as it is.
+func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtime) error {
+	back := func(reason, msg string) error {
+		sb.State, sb.Reason, sb.Message = store.Running, reason, msg
+		return e.st.SaveOp(ctx, sb, sb.Lease, true)
+	}
+	lostPod := func(msg string) error {
+		_ = e.deletePod(ctx, sb.Namespace, sb.Pod, msg)
+		sb.State, sb.Reason, sb.Message = store.Failed, ReasonPodLost, msg
+		sb.Pod, sb.Namespace, sb.PodIP = "", "", ""
+		return e.st.SaveOp(ctx, sb, sb.Lease, true)
+	}
+	if rt.Snapshot == nil {
+		return back(ReasonPauseFailed, "the runtime keeps no snapshot")
+	}
+	snaps, err := e.st.PauseSnapshotsOf(ctx, sb.ID)
+	if err != nil {
+		return err
+	}
+	for _, sn := range snaps {
+		if sn.State == store.SnapReady && !sn.CreatedAt.Before(sb.TransitionAt) {
+			return e.finishPause(ctx, sb, sn.ID, *sn.Size, 0)
+		}
+	}
+	alive := func() (*store.Pod, error) {
+		if sb.Pod == "" {
+			return nil, nil
+		}
+		p, err := e.st.GetPod(ctx, sb.Pod)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if p.IP == "" || p.Phase == store.PodDeleting {
+			return nil, nil
+		}
+		return p, nil
+	}
+	p, err := alive()
+	if err != nil {
+		return err
+	}
+	if p == nil {
+		return lostPod("the pod was lost while pausing")
+	}
+	if e.activeSince(ctx, sb) {
+		return back(ReasonPauseAborted, "activity arrived while pausing")
+	}
+	snapID := fmt.Sprintf("pause-%s-%d-%s", sb.ID, sb.Generation, secret.RandomID(3))
+	sn := &store.Snapshot{ID: snapID, Client: sb.Client, Runtime: sb.Runtime, SandboxID: sb.ID,
+		ObjectKey: e.obj.Key(e.cfg.Instance, sb.ID, snapID), CreatedAt: time.Now()}
+	if err := e.st.InsertPauseSnapshot(ctx, sn); err != nil {
+		return err
+	}
+	res, err := e.takeSnapshot(ctx, sb, rt, p.IP, sn.ObjectKey)
+	if err != nil {
+		sn.State, sn.Reason, sn.Message = store.SnapFailed, "FAILED", err.Error()
+		_, _ = e.st.FinishSnapshot(ctx, sn)
+		e.audit("pause failed", "sandbox", sb.ID, "error", err.Error())
+		if p, perr := alive(); perr == nil && p == nil {
+			return lostPod("the pod was lost while pausing")
+		}
+		return back(ReasonPauseFailed, err.Error())
+	}
+	if e.activeSince(ctx, sb) {
+		sn.State, sn.Reason = store.SnapFailed, "CANCELLED"
+		_, _ = e.st.FinishSnapshot(ctx, sn)
+		return back(ReasonPauseAborted, "activity arrived while pausing")
+	}
+	sn.State, sn.Size, sn.SHA256 = store.SnapReady, &res.Size, res.SHA256
+	if _, err := e.st.FinishSnapshot(ctx, sn); err != nil {
+		return err
+	}
+	return e.finishPause(ctx, sb, snapID, res.Size, res.Took)
+}
+
+// finishPause deletes the pod of a sandbox whose pause snapshot is ready.
+// The pod's address is cleared first, so the gateway stops forwarding.
+func (e *Engine) finishPause(ctx context.Context, sb *store.Sandbox, snapID string, size int64, took time.Duration) error {
+	pod, ns := sb.Pod, sb.Namespace
+	sb.PodIP = ""
+	if err := e.st.SaveOp(ctx, sb, sb.Lease, false); err != nil {
+		return err
+	}
+	if err := e.deletePod(ctx, ns, pod, "paused"); err != nil {
+		return err
+	}
+	now := time.Now()
+	sb.State, sb.PausedAt, sb.RestoreSnapshot = store.Paused, &now, snapID
+	sb.Pod, sb.Namespace = "", ""
+	if !sb.AutoPause {
+		sb.Reason, sb.Message = "", ""
+	}
+	e.audit("sandbox paused", "sandbox", sb.ID, "snapshot", snapID, "bytes", size, "auto", sb.AutoPause)
+	if took > 0 {
+		e.m.Snapshot("pause", size, took)
+	}
+	return e.st.SaveOp(ctx, sb, sb.Lease, true)
+}
+
+// activeSince reports whether an automatic pause should give way: traffic
+// reached the sandbox after the pause began.
+func (e *Engine) activeSince(ctx context.Context, sb *store.Sandbox) bool {
+	if !sb.AutoPause {
+		return false
+	}
+	cur, err := e.st.GetSandbox(ctx, sb.ID, "")
+	return err == nil && cur.LastActivityAt.After(sb.TransitionAt)
+}
+
+// stop deletes a sandbox's pod and its pause snapshots.
+func (e *Engine) stop(ctx context.Context, sb *store.Sandbox) error {
+	if sb.Pod != "" {
+		if err := e.deletePod(ctx, sb.Namespace, sb.Pod, "stopped"); err != nil {
+			return err
+		}
+	}
+	snaps, err := e.st.PauseSnapshotsOf(ctx, sb.ID)
+	if err != nil {
+		return err
+	}
+	for _, sn := range snaps {
+		if err := e.obj.Delete(ctx, sn.ObjectKey); err != nil {
+			return err
+		}
+		if err := e.st.DeleteSnapshotRow(ctx, sn.ID); err != nil {
+			return err
+		}
+	}
+	now := time.Now()
+	sb.State, sb.EndedAt = store.Terminated, &now
+	sb.Pod, sb.Namespace, sb.PodIP, sb.RestoreSnapshot = "", "", "", ""
+	e.audit("sandbox terminated", "sandbox", sb.ID, "reason", sb.Reason)
+	return e.st.SaveOp(ctx, sb, sb.Lease, true)
+}
+
+// deletePod deletes a pod and marks its row; the reconciler forgets the row
+// once Kubernetes has it gone.
+func (e *Engine) deletePod(ctx context.Context, ns, name, why string) error {
+	if name == "" {
+		return nil
+	}
+	if err := e.st.SetPodPhase(ctx, name, store.PodDeleting, why); err != nil {
+		return err
+	}
+	if err := e.kc.Delete(ctx, ns, name); err != nil {
+		f := kube.APIFailure("delete pod "+name, err)
+		return errors.New(f.What)
+	}
+	e.audit("pod deleted", "pod", name, "namespace", ns, "why", why)
+	return nil
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}

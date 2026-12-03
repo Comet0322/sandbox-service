@@ -1,0 +1,839 @@
+// Package store keeps the service's record in Postgres: sandboxes, pods and
+// snapshots. Every replica reads and writes it; a change in flight is owned
+// by one replica at a time through a lease on its row (op_owner, op_until),
+// taken with FOR UPDATE SKIP LOCKED, so a replica that dies leaves the work
+// to another once the lease runs out.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
+)
+
+//go:embed migrations/*.sql
+var migrations embed.FS
+
+// Sandbox states, as OpenSandbox names them.
+const (
+	Pending    = "Pending"
+	Running    = "Running"
+	Pausing    = "Pausing"
+	Paused     = "Paused"
+	Resuming   = "Resuming"
+	Stopping   = "Stopping"
+	Terminated = "Terminated"
+	Failed     = "Failed"
+)
+
+// Transitional states are worked on by a replica holding the row's lease.
+var Transitional = []string{Pending, Pausing, Resuming, Stopping}
+
+// Snapshot states and kinds.
+const (
+	SnapCreating = "Creating"
+	SnapReady    = "Ready"
+	SnapFailed   = "Failed"
+	SnapDeleting = "Deleting"
+
+	KindClient = "client"
+	KindPause  = "pause"
+)
+
+// Pod phases.
+const (
+	PodStarting = "starting"
+	PodReady    = "ready"
+	PodBound    = "bound"
+	PodDeleting = "deleting"
+)
+
+// ErrNotFound is returned for a row that does not exist (or is not the
+// client's).
+var ErrNotFound = errors.New("not found")
+
+type Store struct{ db *pgxpool.Pool }
+
+// Open connects and applies the migrations.
+func Open(ctx context.Context, url string) (*Store, error) {
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("database url: %w", err)
+	}
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.Ping(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("database: %w", err)
+	}
+	sqldb := stdlib.OpenDBFromPool(db)
+	defer sqldb.Close()
+	if err := migrate(ctx, sqldb); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{db: db}, nil
+}
+
+func migrate(ctx context.Context, db *sql.DB) error {
+	p, err := goose.NewProvider(goose.DialectPostgres, db, mustSub(migrations, "migrations"),
+		goose.WithSessionLocker(newLocker()))
+	if err != nil {
+		return err
+	}
+	if _, err := p.Up(ctx); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) Close() { s.db.Close() }
+
+// Ping checks the database answers.
+func (s *Store) Ping(ctx context.Context) error { return s.db.Ping(ctx) }
+
+// ---- sandboxes ----------------------------------------------------------
+
+// IdlePolicy is OpenSandbox's lifecycle.idlePolicy.
+type IdlePolicy struct {
+	IdleTimeoutSeconds int          `json:"idleTimeoutSeconds,omitempty"`
+	OnIdle             string       `json:"onIdle,omitempty"`
+	WakeOnAccess       *bool        `json:"wakeOnAccess,omitempty"`
+	ActiveProbe        *ActiveProbe `json:"activeProbe,omitempty"`
+}
+
+// Wakes reports whether traffic may wake the sandbox.
+func (p *IdlePolicy) Wakes() bool {
+	return p != nil && (p.WakeOnAccess == nil || *p.WakeOnAccess)
+}
+
+type ActiveProbe struct {
+	Port           int    `json:"port"`
+	Path           string `json:"path"`
+	TimeoutSeconds int    `json:"timeoutSeconds,omitempty"`
+}
+
+// RenewalPolicy is OpenSandbox's lifecycle.renewalPolicy.
+type RenewalPolicy struct {
+	ExtendSeconds int `json:"extendSeconds"`
+}
+
+type Sandbox struct {
+	ID              string
+	Client          string
+	Runtime         string
+	State           string
+	Reason          string
+	Message         string
+	Metadata        map[string]string
+	EnvSealed       []byte
+	IdlePolicy      *IdlePolicy
+	RenewalPolicy   *RenewalPolicy
+	RestoreSnapshot string
+	Generation      int
+	Pod             string
+	Namespace       string
+	PodIP           string
+	Attempts        int
+	AutoPause       bool
+	CreatedAt       time.Time
+	ExpiresAt       *time.Time
+	PausedAt        *time.Time
+	TransitionAt    time.Time
+	LastActivityAt  time.Time
+	RenewedAt       *time.Time
+	EndedAt         *time.Time
+	// Lease is the lease token of a claim (ClaimOps); empty otherwise.
+	Lease string
+}
+
+const sandboxCols = `id, client, runtime, state, reason, message, metadata, env_sealed, idle_policy,
+	renewal_policy, coalesce(restore_snapshot, ''), generation, coalesce(pod, ''), coalesce(namespace, ''),
+	coalesce(pod_ip, ''), attempts, auto_pause, created_at, expires_at, paused_at, transition_at,
+	last_activity_at, renewed_at, ended_at`
+
+func scanSandbox(row pgx.Row) (*Sandbox, error) {
+	var sb Sandbox
+	var meta, idle, renew []byte
+	err := row.Scan(&sb.ID, &sb.Client, &sb.Runtime, &sb.State, &sb.Reason, &sb.Message, &meta, &sb.EnvSealed,
+		&idle, &renew, &sb.RestoreSnapshot, &sb.Generation, &sb.Pod, &sb.Namespace, &sb.PodIP, &sb.Attempts,
+		&sb.AutoPause, &sb.CreatedAt, &sb.ExpiresAt, &sb.PausedAt, &sb.TransitionAt, &sb.LastActivityAt,
+		&sb.RenewedAt, &sb.EndedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	sb.Metadata = map[string]string{}
+	_ = json.Unmarshal(meta, &sb.Metadata)
+	if len(idle) > 0 && string(idle) != "null" {
+		sb.IdlePolicy = &IdlePolicy{}
+		_ = json.Unmarshal(idle, sb.IdlePolicy)
+	}
+	if len(renew) > 0 && string(renew) != "null" {
+		sb.RenewalPolicy = &RenewalPolicy{}
+		_ = json.Unmarshal(renew, sb.RenewalPolicy)
+	}
+	return &sb, nil
+}
+
+func jsonOrNil(v any, isNil bool) []byte {
+	if isNil {
+		return nil
+	}
+	b, _ := json.Marshal(v)
+	return b
+}
+
+// InsertSandbox records a new sandbox. With an idempotency key already used
+// by the client, it inserts nothing and returns the earlier sandbox.
+func (s *Store) InsertSandbox(ctx context.Context, sb *Sandbox, idemKey string) (*Sandbox, error) {
+	var out *Sandbox
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if idemKey != "" {
+			var id string
+			err := tx.QueryRow(ctx, `SELECT sandbox_id FROM idempotency WHERE client = $1 AND key = $2`, sb.Client, idemKey).Scan(&id)
+			if err == nil {
+				got, err := scanSandbox(tx.QueryRow(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE id = $1`, id))
+				out = got
+				return err
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+		meta, _ := json.Marshal(sb.Metadata)
+		_, err := tx.Exec(ctx, `INSERT INTO sandboxes (id, client, runtime, state, reason, message, metadata, env_sealed,
+			idle_policy, renewal_policy, restore_snapshot, generation, created_at, expires_at, transition_at, last_activity_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,nullif($11,''),0,$12,$13,$12,$12)`,
+			sb.ID, sb.Client, sb.Runtime, sb.State, sb.Reason, sb.Message, meta, sb.EnvSealed,
+			jsonOrNil(sb.IdlePolicy, sb.IdlePolicy == nil), jsonOrNil(sb.RenewalPolicy, sb.RenewalPolicy == nil),
+			sb.RestoreSnapshot, sb.CreatedAt, sb.ExpiresAt)
+		if err != nil {
+			return err
+		}
+		if idemKey != "" {
+			if _, err := tx.Exec(ctx, `INSERT INTO idempotency (client, key, sandbox_id, created_at) VALUES ($1,$2,$3,$4)`,
+				sb.Client, idemKey, sb.ID, sb.CreatedAt); err != nil {
+				return err
+			}
+		}
+		out = sb
+		return nil
+	})
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "23505" && idemKey != "" {
+		// A concurrent create with the same key won; return its sandbox.
+		return s.InsertSandbox(ctx, sb, idemKey)
+	}
+	return out, err
+}
+
+// GetSandbox reads a sandbox; with client set, only that client's.
+func (s *Store) GetSandbox(ctx context.Context, id, client string) (*Sandbox, error) {
+	sb, err := scanSandbox(s.db.QueryRow(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE id = $1`, id))
+	if err != nil {
+		return nil, err
+	}
+	if client != "" && sb.Client != client {
+		return nil, ErrNotFound
+	}
+	return sb, nil
+}
+
+// ListSandboxes pages through a client's sandboxes, newest first.
+func (s *Store) ListSandboxes(ctx context.Context, client string, states []string, meta map[string]string, page, size int) ([]*Sandbox, int, error) {
+	where := []string{"client = $1"}
+	args := []any{client}
+	if len(states) > 0 {
+		args = append(args, states)
+		where = append(where, fmt.Sprintf("state = ANY($%d)", len(args)))
+	}
+	if len(meta) > 0 {
+		b, _ := json.Marshal(meta)
+		args = append(args, b)
+		where = append(where, fmt.Sprintf("metadata @> $%d", len(args)))
+	}
+	w := strings.Join(where, " AND ")
+	var total int
+	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM sandboxes WHERE `+w, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	args = append(args, size, (page-1)*size)
+	rows, err := s.db.Query(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE `+w+
+		fmt.Sprintf(` ORDER BY created_at DESC, id LIMIT $%d OFFSET $%d`, len(args)-1, len(args)), args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out []*Sandbox
+	for rows.Next() {
+		sb, err := scanSandbox(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, sb)
+	}
+	return out, total, rows.Err()
+}
+
+// SandboxesIn lists every sandbox in the given states.
+func (s *Store) SandboxesIn(ctx context.Context, states ...string) ([]*Sandbox, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE state = ANY($1)`, states)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Sandbox
+	for rows.Next() {
+		sb, err := scanSandbox(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sb)
+	}
+	return out, rows.Err()
+}
+
+// PatchMetadata merges patch into a sandbox's metadata; a nil value
+// removes the key.
+func (s *Store) PatchMetadata(ctx context.Context, id, client string, patch map[string]*string) (*Sandbox, error) {
+	var out *Sandbox
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		sb, err := scanSandbox(tx.QueryRow(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE id = $1 AND client = $2 FOR UPDATE`, id, client))
+		if err != nil {
+			return err
+		}
+		for k, v := range patch {
+			if v == nil {
+				delete(sb.Metadata, k)
+			} else {
+				sb.Metadata[k] = *v
+			}
+		}
+		b, _ := json.Marshal(sb.Metadata)
+		if _, err := tx.Exec(ctx, `UPDATE sandboxes SET metadata = $2 WHERE id = $1`, id, b); err != nil {
+			return err
+		}
+		out = sb
+		return nil
+	})
+	return out, err
+}
+
+// Transition moves a sandbox from one of from to to, releasing any lease;
+// false when it was not in one of from.
+func (s *Store) Transition(ctx context.Context, id, client string, from []string, to, reason, message string, autoPause bool) (bool, error) {
+	tag, err := s.db.Exec(ctx, `UPDATE sandboxes SET state = $3, reason = $4, message = $5, auto_pause = $6,
+		transition_at = now(), op_owner = NULL, op_until = NULL
+		WHERE id = $1 AND ($2 = '' OR client = $2) AND state = ANY($7)`, id, client, to, reason, message, autoPause, from)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// SetExpiry sets a sandbox's expiry.
+func (s *Store) SetExpiry(ctx context.Context, id, client string, at time.Time) (bool, error) {
+	tag, err := s.db.Exec(ctx, `UPDATE sandboxes SET expires_at = $3 WHERE id = $1 AND client = $2
+		AND state <> ALL($4)`, id, client, at, []string{Terminated, Stopping})
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// ClaimOps takes the lease of up to limit sandboxes in a transitional
+// state that no live replica holds. Each claim gets its own lease token,
+// owner plus a random suffix, in Sandbox.Lease: a request that changes the
+// state clears the lease, so a worker still holding the old token can no
+// longer write.
+func (s *Store) ClaimOps(ctx context.Context, owner string, lease time.Duration, limit int) ([]*Sandbox, error) {
+	var out []*Sandbox
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT `+sandboxCols+` FROM sandboxes
+			WHERE state = ANY($1) AND (op_until IS NULL OR op_until < now())
+			ORDER BY transition_at LIMIT $2 FOR UPDATE SKIP LOCKED`, Transitional, limit)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			sb, err := scanSandbox(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			out = append(out, sb)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, sb := range out {
+			sb.Lease = owner + "/" + randomSuffix()
+			if _, err := tx.Exec(ctx, `UPDATE sandboxes SET op_owner = $2, op_until = now() + $3::interval WHERE id = $1`,
+				sb.ID, sb.Lease, lease.String()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// ReleaseOp gives a lease up at once, so the next claim may take the row.
+func (s *Store) ReleaseOp(ctx context.Context, id, lease string) error {
+	_, err := s.db.Exec(ctx, `UPDATE sandboxes SET op_owner = NULL, op_until = NULL WHERE id = $1 AND op_owner = $2`, id, lease)
+	return err
+}
+
+// ExtendOp keeps a lease; false when another replica took it.
+func (s *Store) ExtendOp(ctx context.Context, id, owner string, lease time.Duration) (bool, error) {
+	tag, err := s.db.Exec(ctx, `UPDATE sandboxes SET op_until = now() + $3::interval WHERE id = $1 AND op_owner = $2`,
+		id, owner, lease.String())
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// ErrLostLease is returned when another replica took over a sandbox.
+var ErrLostLease = errors.New("store: lease lost")
+
+// SaveOp writes what a replica holding the lease changed. release ends the
+// lease (the sandbox reached a stable state). A state change sets
+// transition_at.
+func (s *Store) SaveOp(ctx context.Context, sb *Sandbox, owner string, release bool) error {
+	tag, err := s.db.Exec(ctx, `UPDATE sandboxes SET
+		transition_at = CASE WHEN state <> $2 THEN now() ELSE transition_at END,
+		state = $2, reason = $3, message = $4, restore_snapshot = nullif($5, ''), generation = $6,
+		pod = nullif($7, ''), namespace = nullif($8, ''), pod_ip = nullif($9, ''), attempts = $10,
+		paused_at = $11, ended_at = $12, expires_at = $13,
+		last_activity_at = CASE WHEN $2 = 'Running' AND state <> 'Running' THEN now() ELSE last_activity_at END,
+		op_owner = CASE WHEN $14 THEN NULL ELSE op_owner END,
+		op_until = CASE WHEN $14 THEN NULL ELSE op_until END
+		WHERE id = $1 AND op_owner = $15`,
+		sb.ID, sb.State, sb.Reason, sb.Message, sb.RestoreSnapshot, sb.Generation, sb.Pod, sb.Namespace, sb.PodIP,
+		sb.Attempts, sb.PausedAt, sb.EndedAt, sb.ExpiresAt, release, owner)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrLostLease
+	}
+	return nil
+}
+
+// FailRunning marks a running sandbox failed (its pod was lost), unless it
+// moved on meanwhile.
+func (s *Store) FailRunning(ctx context.Context, id string, generation int, reason, message string) (bool, error) {
+	tag, err := s.db.Exec(ctx, `UPDATE sandboxes SET state = 'Failed', reason = $3, message = $4, transition_at = now(),
+		pod = NULL, pod_ip = NULL, op_owner = NULL, op_until = NULL
+		WHERE id = $1 AND generation = $2 AND state = 'Running'`, id, generation, reason, message)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// RecordActivity raises last_activity_at of each sandbox to its time.
+func (s *Store) RecordActivity(ctx context.Context, at map[string]time.Time) error {
+	if len(at) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(at))
+	ts := make([]time.Time, 0, len(at))
+	for id, t := range at {
+		ids = append(ids, id)
+		ts = append(ts, t)
+	}
+	_, err := s.db.Exec(ctx, `UPDATE sandboxes s SET last_activity_at = greatest(s.last_activity_at, a.t)
+		FROM unnest($1::text[], $2::timestamptz[]) AS a(id, t) WHERE s.id = a.id`, ids, ts)
+	return err
+}
+
+// Renew moves the expiry of a renew-on-access sandbox forward, at most
+// once a minute.
+func (s *Store) Renew(ctx context.Context, id string, until time.Time) error {
+	_, err := s.db.Exec(ctx, `UPDATE sandboxes SET expires_at = greatest(expires_at, $2), renewed_at = now()
+		WHERE id = $1 AND renewal_policy IS NOT NULL AND state = ANY($3)
+		AND (renewed_at IS NULL OR renewed_at < now() - interval '1 minute')`, id, until, []string{Running, Pausing, Resuming})
+	return err
+}
+
+// PurgeEnded deletes terminated sandboxes that ended before t.
+func (s *Store) PurgeEnded(ctx context.Context, t time.Time) error {
+	_, err := s.db.Exec(ctx, `DELETE FROM sandboxes WHERE state = 'Terminated' AND ended_at < $1`, t)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(ctx, `DELETE FROM idempotency WHERE created_at < now() - interval '1 day'`)
+	return err
+}
+
+// ---- pods ---------------------------------------------------------------
+
+type Pod struct {
+	Name            string
+	Namespace       string
+	Runtime         string
+	Hash            string
+	SandboxID       string
+	Generation      int
+	RestoreSnapshot string
+	Phase           string
+	IP              string
+	Reason          string
+	CreatedAt       time.Time
+	ReadyAt         *time.Time
+}
+
+const podCols = `name, namespace, runtime, hash, coalesce(sandbox_id, ''), generation, coalesce(restore_snapshot, ''),
+	phase, coalesce(ip, ''), reason, created_at, ready_at`
+
+func scanPod(row pgx.Row) (*Pod, error) {
+	var p Pod
+	err := row.Scan(&p.Name, &p.Namespace, &p.Runtime, &p.Hash, &p.SandboxID, &p.Generation, &p.RestoreSnapshot,
+		&p.Phase, &p.IP, &p.Reason, &p.CreatedAt, &p.ReadyAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &p, err
+}
+
+// InsertPod records a pod before it is created in Kubernetes, so a replica
+// that dies mid-create leaves a row the orphan sweep finds.
+func (s *Store) InsertPod(ctx context.Context, p *Pod) error {
+	_, err := s.db.Exec(ctx, `INSERT INTO pods (name, namespace, runtime, hash, sandbox_id, generation, restore_snapshot, phase, created_at)
+		VALUES ($1,$2,$3,$4,nullif($5,''),$6,nullif($7,''),$8,$9)`,
+		p.Name, p.Namespace, p.Runtime, p.Hash, p.SandboxID, p.Generation, p.RestoreSnapshot, p.Phase, p.CreatedAt)
+	return err
+}
+
+// Pods lists every pod row.
+func (s *Store) Pods(ctx context.Context) ([]*Pod, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+podCols+` FROM pods ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Pod
+	for rows.Next() {
+		p, err := scanPod(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// GetPod reads one pod row.
+func (s *Store) GetPod(ctx context.Context, name string) (*Pod, error) {
+	return scanPod(s.db.QueryRow(ctx, `SELECT `+podCols+` FROM pods WHERE name = $1`, name))
+}
+
+// PodReady marks a starting pod ready at ip.
+func (s *Store) PodReady(ctx context.Context, name, ip string) error {
+	_, err := s.db.Exec(ctx, `UPDATE pods SET phase = CASE WHEN phase = 'starting' THEN 'ready' ELSE phase END,
+		ip = $2, ready_at = coalesce(ready_at, now()) WHERE name = $1`, name, ip)
+	return err
+}
+
+// SetPodPhase sets a pod's phase and reason.
+func (s *Store) SetPodPhase(ctx context.Context, name, phase, reason string) error {
+	_, err := s.db.Exec(ctx, `UPDATE pods SET phase = $2, reason = $3 WHERE name = $1`, name, phase, reason)
+	return err
+}
+
+// DeletePodRow forgets a pod that is gone.
+func (s *Store) DeletePodRow(ctx context.Context, name string) error {
+	_, err := s.db.Exec(ctx, `DELETE FROM pods WHERE name = $1`, name)
+	return err
+}
+
+// ClaimWarmPod binds the oldest ready warm pod of the runtime's current
+// template to a sandbox; nil when there is none.
+func (s *Store) ClaimWarmPod(ctx context.Context, runtime, hash, sandbox string, generation int) (*Pod, error) {
+	p, err := scanPod(s.db.QueryRow(ctx, `UPDATE pods SET sandbox_id = $3, generation = $4, phase = 'bound'
+		WHERE name = (SELECT name FROM pods WHERE runtime = $1 AND hash = $2 AND phase = 'ready' AND sandbox_id IS NULL
+			ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+		RETURNING `+podCols, runtime, hash, sandbox, generation))
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	return p, err
+}
+
+// TakeSpare marks an unbound pod deleting, unless a sandbox took it
+// meanwhile; false then.
+func (s *Store) TakeSpare(ctx context.Context, name, why string) (bool, error) {
+	tag, err := s.db.Exec(ctx, `UPDATE pods SET phase = 'deleting', reason = $2
+		WHERE name = $1 AND sandbox_id IS NULL AND phase IN ('starting', 'ready')`, name, why)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// BindPod marks a pod made for a sandbox as bound.
+func (s *Store) BindPod(ctx context.Context, name string) error {
+	_, err := s.db.Exec(ctx, `UPDATE pods SET phase = 'bound' WHERE name = $1`, name)
+	return err
+}
+
+// WithRuntimeLock runs fn while holding a transaction-scoped advisory lock
+// for the runtime, so two replicas never top up the same warm pool at once.
+// ok is false when another replica holds it.
+func (s *Store) WithRuntimeLock(ctx context.Context, runtime string, fn func() error) (ok bool, err error) {
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtext('sandbox-service:warm:' || $1))`, runtime).Scan(&ok); err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		return fn()
+	})
+	return ok, err
+}
+
+// ---- snapshots ----------------------------------------------------------
+
+type Snapshot struct {
+	ID           string
+	Client       string
+	Runtime      string
+	SandboxID    string
+	Kind         string
+	Name         string
+	State        string
+	Reason       string
+	Message      string
+	ObjectKey    string
+	Size         *int64
+	SHA256       string
+	CreatedAt    time.Time
+	TransitionAt time.Time
+	ExpiresAt    *time.Time
+}
+
+const snapCols = `id, client, runtime, sandbox_id, kind, name, state, reason, message, object_key, size_bytes,
+	coalesce(sha256, ''), created_at, transition_at, expires_at`
+
+func scanSnap(row pgx.Row) (*Snapshot, error) {
+	var sn Snapshot
+	err := row.Scan(&sn.ID, &sn.Client, &sn.Runtime, &sn.SandboxID, &sn.Kind, &sn.Name, &sn.State, &sn.Reason,
+		&sn.Message, &sn.ObjectKey, &sn.Size, &sn.SHA256, &sn.CreatedAt, &sn.TransitionAt, &sn.ExpiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &sn, err
+}
+
+// InsertSnapshot records a snapshot to take. A client snapshot is refused
+// (returns the running one) while another of the same sandbox is Creating.
+func (s *Store) InsertSnapshot(ctx context.Context, sn *Snapshot) (*Snapshot, error) {
+	var out *Snapshot
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('sandbox-service:snap:' || $1))`, sn.SandboxID); err != nil {
+			return err
+		}
+		running, err := scanSnap(tx.QueryRow(ctx, `SELECT `+snapCols+` FROM snapshots WHERE sandbox_id = $1 AND kind = $2
+			AND state = 'Creating' LIMIT 1`, sn.SandboxID, sn.Kind))
+		if err == nil {
+			out = running
+			return nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO snapshots (id, client, runtime, sandbox_id, kind, name, state, object_key, created_at, transition_at, expires_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10)`,
+			sn.ID, sn.Client, sn.Runtime, sn.SandboxID, sn.Kind, sn.Name, sn.State, sn.ObjectKey, sn.CreatedAt, sn.ExpiresAt)
+		out = sn
+		return err
+	})
+	return out, err
+}
+
+// GetSnapshot reads a snapshot; with client set, only that client's
+// client-kind snapshots.
+func (s *Store) GetSnapshot(ctx context.Context, id, client string) (*Snapshot, error) {
+	sn, err := scanSnap(s.db.QueryRow(ctx, `SELECT `+snapCols+` FROM snapshots WHERE id = $1`, id))
+	if err != nil {
+		return nil, err
+	}
+	if client != "" && (sn.Client != client || sn.Kind != KindClient) {
+		return nil, ErrNotFound
+	}
+	return sn, nil
+}
+
+// ListSnapshots pages through a client's snapshots, newest first.
+func (s *Store) ListSnapshots(ctx context.Context, client, sandbox, name string, states []string, page, size int) ([]*Snapshot, int, error) {
+	where := []string{"client = $1", "kind = 'client'", "state <> 'Deleting'"}
+	args := []any{client}
+	if sandbox != "" {
+		args = append(args, sandbox)
+		where = append(where, fmt.Sprintf("sandbox_id = $%d", len(args)))
+	}
+	if name != "" {
+		args = append(args, name)
+		where = append(where, fmt.Sprintf("name = $%d", len(args)))
+	}
+	if len(states) > 0 {
+		args = append(args, states)
+		where = append(where, fmt.Sprintf("state = ANY($%d)", len(args)))
+	}
+	w := strings.Join(where, " AND ")
+	var total int
+	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM snapshots WHERE `+w, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	args = append(args, size, (page-1)*size)
+	rows, err := s.db.Query(ctx, `SELECT `+snapCols+` FROM snapshots WHERE `+w+
+		fmt.Sprintf(` ORDER BY created_at DESC, id LIMIT $%d OFFSET $%d`, len(args)-1, len(args)), args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out []*Snapshot
+	for rows.Next() {
+		sn, err := scanSnap(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, sn)
+	}
+	return out, total, rows.Err()
+}
+
+// ClaimSnapshotOps takes the lease of snapshots to create or delete.
+func (s *Store) ClaimSnapshotOps(ctx context.Context, owner string, lease time.Duration, limit int) ([]*Snapshot, error) {
+	var out []*Snapshot
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT `+snapCols+` FROM snapshots
+			WHERE state = ANY($1) AND kind = 'client' AND (op_until IS NULL OR op_until < now())
+			ORDER BY transition_at LIMIT $2 FOR UPDATE SKIP LOCKED`, []string{SnapCreating, SnapDeleting}, limit)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			sn, err := scanSnap(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			out = append(out, sn)
+		}
+		rows.Close()
+		for _, sn := range out {
+			if _, err := tx.Exec(ctx, `UPDATE snapshots SET op_owner = $2, op_until = now() + $3::interval WHERE id = $1`,
+				sn.ID, owner, lease.String()); err != nil {
+				return err
+			}
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// FinishSnapshot records the outcome of a snapshot being created; false
+// when it is no longer Creating (deleted meanwhile).
+func (s *Store) FinishSnapshot(ctx context.Context, sn *Snapshot) (bool, error) {
+	tag, err := s.db.Exec(ctx, `UPDATE snapshots SET transition_at = now(),
+		state = $2, reason = $3, message = $4, size_bytes = $5, sha256 = nullif($6, ''),
+		op_owner = NULL, op_until = NULL WHERE id = $1 AND state = 'Creating'`,
+		sn.ID, sn.State, sn.Reason, sn.Message, sn.Size, sn.SHA256)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// MarkSnapshotDeleting queues a snapshot's deletion.
+func (s *Store) MarkSnapshotDeleting(ctx context.Context, id, client string) (bool, error) {
+	// A snapshot being created is not deleted: its creator still writes.
+	tag, err := s.db.Exec(ctx, `UPDATE snapshots SET state = 'Deleting', transition_at = now(), op_owner = NULL, op_until = NULL
+		WHERE id = $1 AND ($2 = '' OR (client = $2 AND kind = 'client')) AND state IN ('Ready', 'Failed')`, id, client)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// ExpireSnapshots queues the deletion of client snapshots past their expiry.
+func (s *Store) ExpireSnapshots(ctx context.Context) error {
+	_, err := s.db.Exec(ctx, `UPDATE snapshots SET state = 'Deleting', transition_at = now(), op_owner = NULL, op_until = NULL
+		WHERE kind = 'client' AND state IN ('Ready', 'Failed') AND expires_at < now()`)
+	return err
+}
+
+// DeleteSnapshotRow forgets a snapshot whose object is gone.
+func (s *Store) DeleteSnapshotRow(ctx context.Context, id string) error {
+	_, err := s.db.Exec(ctx, `DELETE FROM snapshots WHERE id = $1`, id)
+	return err
+}
+
+// PauseSnapshotsOf lists the pause snapshots of a sandbox.
+func (s *Store) PauseSnapshotsOf(ctx context.Context, sandbox string) ([]*Snapshot, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+snapCols+` FROM snapshots WHERE sandbox_id = $1 AND kind = 'pause'`, sandbox)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Snapshot
+	for rows.Next() {
+		sn, err := scanSnap(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sn)
+	}
+	return out, rows.Err()
+}
+
+// OrphanPauseSnapshots lists pause snapshots whose sandbox is gone or has
+// moved past them.
+func (s *Store) OrphanPauseSnapshots(ctx context.Context) ([]*Snapshot, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+snapCols+` FROM snapshots sn WHERE kind = 'pause' AND state <> 'Creating'
+		AND transition_at < now() - interval '1 minute'
+		AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = sn.sandbox_id AND s.state <> 'Terminated'
+			AND (coalesce(s.restore_snapshot, '') = sn.id OR s.state = ANY($1)))`, Transitional)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Snapshot
+	for rows.Next() {
+		sn, err := scanSnap(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sn)
+	}
+	return out, rows.Err()
+}
+
+// InsertPauseSnapshot records the snapshot a pause takes, Creating.
+func (s *Store) InsertPauseSnapshot(ctx context.Context, sn *Snapshot) error {
+	_, err := s.db.Exec(ctx, `INSERT INTO snapshots (id, client, runtime, sandbox_id, kind, name, state, object_key, created_at, transition_at)
+		VALUES ($1,$2,$3,$4,'pause','', 'Creating', $5, $6, $6) ON CONFLICT (id) DO NOTHING`,
+		sn.ID, sn.Client, sn.Runtime, sn.SandboxID, sn.ObjectKey, sn.CreatedAt)
+	return err
+}

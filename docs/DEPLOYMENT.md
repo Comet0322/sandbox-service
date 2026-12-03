@@ -1,0 +1,177 @@
+# Deploying the sandbox service
+
+What you need, in order, to run the service in a cluster where you have only
+namespace-level permissions. Every file named here is in `deploy/`.
+
+## What you need
+
+| Thing | Notes |
+| --- | --- |
+| A namespace for the service | Two Deployments (control, gateway) and their Services |
+| One or more namespaces for sandbox pods | You (or an administrator) apply one bundle per namespace: Role, RoleBinding, an anchor Deployment, NetworkPolicies |
+| Postgres | A database the service may create tables in; it migrates itself at start |
+| An S3-compatible bucket | MinIO or any S3 API; keys that may read, write and delete objects in it (and create it, if it does not exist) |
+| A registry | For two images: the service and execd |
+| Optional: Istio | NetworkPolicy alone is enough; with Istio, see [Istio](#istio) |
+
+The service never needs cluster-scoped objects, CRDs or RuntimeClasses. In
+each sandbox namespace its ServiceAccount may only `create`, `delete`, `get`,
+`list` and `watch` pods, and `get` the anchor Deployment. Every pod it creates
+passes Pod Security `restricted` if the template does.
+
+## 1. Build the images
+
+```bash
+docker build -t registry.example.internal/sandbox-service:v1 .
+docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v1 .
+docker push registry.example.internal/sandbox-service:v1
+docker push registry.example.internal/sandbox-execd:v1
+```
+
+`Dockerfile.execd` builds OpenSandbox's execd, unmodified, from the commit
+pinned in its `OPENSANDBOX_COMMIT`. Scan both images before use, and again
+after bumping the commit.
+
+## 2. Prepare each sandbox namespace
+
+```bash
+OBJECT_STORE_CIDR=10.20.30.40/32 OBJECT_STORE_PORT=9000 \
+EXTRA_EGRESS_FILE=deploy/examples/egress-multica.yaml \
+  deploy/namespace/render.sh team-a-sandboxes sandbox-system | kubectl apply -f -
+```
+
+The bundle allows sandbox pods to receive traffic only from the service's
+pods, and to reach only DNS, the object store, and what `EXTRA_EGRESS_FILE`
+adds (for Multica pods: the sandbox manager, the git MCP, the model gateway).
+Use `OBJECT_STORE_NAMESPACE` instead of the CIDR when the object store runs
+in the cluster.
+
+If you cannot create Roles in a namespace, give the rendered YAML to whoever
+can. A namespace the service cannot list pods in is reported unhealthy at
+start (log line `namespace unhealthy`) and skipped; the others keep working.
+
+## 3. Configure
+
+Copy `deploy/examples/` into your deployment repository:
+
+- `config.yaml`: namespaces in placement order, clients, runtimes. Every
+  `PLACEHOLDER` needs a value.
+- one pod template per runtime (`multica-pod.yaml`, `oma-pod.yaml`): the
+  workload only. The service adds labels, owner, execd and its volumes. It
+  refuses a template with `hostPath`, `privileged`, added capabilities, host
+  namespaces, a service account token, or no `runAsUser`.
+- `kustomization.yaml`: the overlay.
+
+Create the Secret the service reads:
+
+```bash
+openssl rand -hex 32 > master-key
+openssl rand -hex 32 > payload-key
+openssl rand -hex 32 > client-manager   # give this to the sandbox manager
+openssl rand -hex 32 > client-oma       # give this to OMA
+kubectl -n sandbox-system create secret generic sandbox-service-secrets \
+  --from-file=database-url --from-file=master-key --from-file=payload-key \
+  --from-file=s3-access-key --from-file=s3-secret-key \
+  --from-file=client-manager --from-file=client-oma
+```
+
+`master-key` derives every token the service hands out; all replicas share
+it, and changing it invalidates every route token and cuts the gateway off
+from running sandboxes until they are resumed. `payload-key` encrypts the `env` of creates at rest.
+
+## 4. Deploy
+
+```bash
+kubectl apply -k path/to/your/overlay
+kubectl -n sandbox-system rollout status deployment/sandbox-service deployment/sandbox-gateway
+```
+
+Check:
+
+```bash
+kubectl -n sandbox-system port-forward svc/sandbox-service 18090:8080 &
+curl -s -X POST http://127.0.0.1:18090/v1/sandboxes \
+  -H "OPEN-SANDBOX-API-KEY: $(cat client-oma)" -H 'content-type: application/json' -d '{}'
+kubectl -n sandbox-system port-forward svc/sandbox-service 19090:9090 &
+curl -s http://127.0.0.1:19090/v1/admin/inventory | jq .namespaces
+```
+
+## 5. Connect the clients
+
+**OMA**, with its OpenSandbox adapter:
+
+```
+SANDBOX_PROVIDER=opensandbox
+OPENSANDBOX_DOMAIN=sandbox-service.sandbox-system.svc.cluster.local:8080
+OPENSANDBOX_API_KEY=<client-oma>
+OPENSANDBOX_RUNTIME=kubernetes
+SANDBOX_IMAGE=<the image in oma-pod.yaml>
+```
+
+OMA must reach the gateway at `gateway_host` (the endpoints point there) on
+port 8081, including the stdio relay ports for harness-in-sandbox.
+
+**sandbox-manager**: its client of this API (sandbox-manager repository).
+
+## Runtimes
+
+| Setting | Meaning |
+| --- | --- |
+| `template` | The workload pod. |
+| `execd` | `sidecar` (default): clients' commands run in execd's container. `workload`: execd is copied into the workload container and becomes its init process, running the workload's `command` as its entrypoint, so clients' commands run in the workload's image (OMA). The template must give the container's `command`. |
+| `start` | With `execd: workload`, `on_bind` starts the workload's command only when a sandbox takes the pod, with the create's `env`: a warm pod waits with its image pulled and execd up, but without the workload running (Multica: the daemon's token comes with the create). A liveness probe in the template must pass before the workload starts. |
+| `namespaces` | Where its pods go, in order. |
+| `warm`, `max` | Ready pods kept for creates; most pods at once, warm ones included. |
+| `start_timeout` | A pod not ready by then is deleted and another tried. |
+| `ports` | Ports (or ranges) the gateway forwards besides execd's 44772. |
+| `credential` | An env var a container gets: a per-pod value the client reads from the sandbox's `extensions.credential`. |
+| `expiry` | Default and maximum lifetime; `renew-expiration` moves it. |
+| `paused_ttl` | A sandbox paused this long ends, snapshot and all. |
+| `snapshot` | What a pause or snapshot keeps: `include` and `exclude` are paths relative to the `volume` (an emptyDir mounted in the workload container); `.` means every top-level entry; `**/x` excludes `x` at any depth. `max_size` bounds the archive; `retain` is how long a client snapshot lives. |
+| `idle_policy` | Default auto-pause for creates that send none. |
+
+Changing a runtime replaces its warm pods; running sandboxes keep theirs.
+
+## Istio
+
+Sandbox pods need no mesh. If the namespace injects sidecars, either label
+the template's pods `sidecar.istio.io/inject: "false"`, or keep the sidecar
+and use `deploy/examples/istio.yaml`: a `Sidecar` with `REGISTRY_ONLY` and a
+`ServiceEntry` per external host. Under Pod Security `restricted` the mesh
+must run the Istio CNI plugin, since `istio-init` needs `NET_ADMIN`.
+
+## Measure after the first deployment
+
+From `GET :9090/metrics` on the control pods:
+
+- `sandbox_start_seconds{kind="resume"}`: request to Running for a resume,
+  a cold start with the snapshot restored. If its p95 is too high, check
+  `sandbox_pod_ready_seconds` (scheduling and image pull) against
+  `sandbox_snapshot_bytes`.
+- `sandbox_start_seconds{kind="create"}`: near zero while warm pods last;
+  raise `warm` if it is not.
+- `sandbox_pod_failures_total` by kind; `sandbox_sandboxes` by state.
+
+## Operations
+
+- Logs are JSON on stderr; lines with `"audit":true` record every pod
+  created or deleted and every state change.
+- `GET :9090/v1/admin/inventory` lists the namespaces' health and every pod.
+- Postgres holds everything; back it up like any other service database.
+  Losing it loses the sandboxes' records (pods without a record are deleted
+  after two minutes) and the snapshot index.
+- Add a lifecycle rule on the bucket (for example 14 days) as a backstop to
+  the service deleting snapshots itself.
+- Two replicas of each role tolerate one failure. Work a replica was doing
+  is taken over when its 30-second lease runs out.
+
+## Known limits
+
+- Pause keeps files only, not memory or processes.
+- Resume always starts a new pod (cold): its time is scheduling, image pull,
+  snapshot download and the workload's start.
+- Clients reach ports only through the gateway with a route token; there is
+  no browser access yet.
+- The object store's presigned GET for a restore sits in the restore init
+  container's environment for its 10 minutes, readable by anyone who can
+  read pods in that namespace.

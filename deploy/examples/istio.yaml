@@ -1,0 +1,20 @@
+# Only where the cluster runs Istio. Under Pod Security "restricted" the
+# mesh must use the Istio CNI plugin (istio-init needs NET_ADMIN). Apply per
+# sandbox namespace; PLACEHOLDER hosts.
+#
+# Only registered hosts are reachable from sandbox pods:
+apiVersion: networking.istio.io/v1
+kind: Sidecar
+metadata: {name: default, namespace: team-a-sandboxes}
+spec:
+  outboundTrafficPolicy: {mode: REGISTRY_ONLY}
+---
+# One ServiceEntry per external host a runtime may reach, e.g. a package mirror:
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata: {name: package-mirror, namespace: team-a-sandboxes}
+spec:
+  hosts: [npm-mirror.example.internal]
+  location: MESH_EXTERNAL
+  resolution: DNS
+  ports: [{number: 443, name: https, protocol: TLS}]
