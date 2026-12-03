@@ -179,6 +179,15 @@ func TestResolverAndServiceAccounts(t *testing.T) {
 	if sa := c.Runtimes["r1"].ServiceAccount; sa != "oma-sandbox" {
 		t.Fatalf("service account %q", sa)
 	}
+	if c, err := load(t, "  gw: {key_file: key-r, resolver: true, resolve_runtimes: [r1]}\n", ""); err != nil || len(c.Clients["gw"].ResolveRuntimes) != 1 {
+		t.Fatalf("resolve_runtimes: %v", err)
+	}
+	if _, err := load(t, "  gw: {key_file: key-r, resolver: true, resolve_runtimes: [nope]}\n", ""); err == nil || !strings.Contains(err.Error(), "unknown resolve runtime") {
+		t.Fatalf("unknown resolve runtime: %v", err)
+	}
+	if _, err := load(t, "  gw: {key_file: key-r, runtimes: [r1], resolve_runtimes: [r1]}\n", ""); err == nil || !strings.Contains(err.Error(), "is for a resolver") {
+		t.Fatalf("resolve_runtimes without resolver: %v", err)
+	}
 	if _, err := load(t, "  gw: {key_file: key-r, resolver: true, runtimes: [r1]}\n", ""); err == nil || !strings.Contains(err.Error(), "resolver has no runtimes") {
 		t.Fatalf("resolver with runtimes: %v", err)
 	}

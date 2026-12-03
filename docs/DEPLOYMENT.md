@@ -127,7 +127,9 @@ See the spec's open questions.
 
 **A gateway that identifies sandboxes by address** (for example a git
 gateway, so that sandboxes hold no git credential): give it a client with
-`resolver: true` and no runtimes. Its key opens only
+`resolver: true`, no runtimes, and `resolve_runtimes` naming the runtimes it
+fronts (empty: all; an address of another runtime is 404). Its key opens
+only
 
 ```
 GET /v1/resolve?namespace=<ns>&ip=<pod address>
@@ -152,9 +154,26 @@ deleted, or an address two pods claim, is 404. The caller should:
 A resume keeps the sandbox ID and metadata with a new pod and address and
 a higher `generation`; a restore from a snapshot is a new sandbox. Any
 process in the sandbox shares its address, so scope what the gateway
-allows per sandbox tightly. The address is as trustworthy as the cluster's
-network: keep the namespace to the service's pods, and rely on the CNI's
-anti-spoofing and the mesh's mTLS.
+allows per sandbox tightly.
+
+What an answer proves, and its limits:
+
+- The mTLS identity proves "a pod of this runtime's service account"; the
+  address picks the sandbox. That holds only while no one else can create
+  pods in a sandbox namespace: the service watches its own pods only, and
+  any pod given the runtime's service account carries its mesh identity.
+  Keep pod creation in sandbox namespaces to the service.
+- A pod that dies frees its address before the watch (and so the store)
+  learns of it. A new pod on the same node can receive the address and
+  connect in that window, and resolve to the old sandbox until the watch
+  catches up (seconds; longer across a watch reconnect). Only a per-pod
+  credential would close it; treat an answer as best-effort for the
+  sandbox, firm for the runtime.
+- Only a pod's primary address is recorded: on a dual-stack cluster, ask
+  with the address family the pod reports first.
+- The answer carries the owning client and the sandbox's metadata: give a
+  resolver key only to a gateway trusted with that, scoped with
+  `resolve_runtimes`.
 
 **sandbox-manager**: its client of this API (sandbox-manager repository).
 

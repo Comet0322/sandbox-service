@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -435,7 +436,7 @@ type resolveJSON struct {
 // store and the watch afresh: pod IPs are reused. Only a Running sandbox
 // whose bound pod is, live, the only one with the address resolves; every
 // other case is 404, so a caller denies.
-func (s *Server) resolve(w http.ResponseWriter, r *http.Request, _ string, _ *config.Client) {
+func (s *Server) resolve(w http.ResponseWriter, r *http.Request, _ string, cl *config.Client) {
 	ns, rawIP := r.URL.Query().Get("namespace"), r.URL.Query().Get("ip")
 	addr, err := netip.ParseAddr(rawIP)
 	if err != nil || !validNamespace(ns) || addr.Zone() != "" {
@@ -444,7 +445,9 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request, _ string, _ *co
 	}
 	ip := addr.Unmap().String()
 	sb, err := s.st.SandboxAt(r.Context(), ns, ip)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && !s.eng.PodLive(ns, sb.Pod, ip)) {
+	// A runtime outside the resolver's scope is not its business: 404, like
+	// any address it may not know about.
+	if errors.Is(err, store.ErrNotFound) || (err == nil && ((len(cl.ResolveRuntimes) > 0 && !slices.Contains(cl.ResolveRuntimes, sb.Runtime)) || !s.eng.PodLive(ns, sb.Pod, ip))) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "no running sandbox has this address")
 		return
 	}

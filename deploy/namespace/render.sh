@@ -18,6 +18,12 @@ set -eu
 ns=${1:?sandbox namespace}
 svc=${2:?service namespace}
 port=${OBJECT_STORE_PORT:-9000}
+set -f # service account names, not patterns
+for sa in ${SANDBOX_SERVICE_ACCOUNTS:-}; do
+	case $sa in
+	*[!a-z0-9-]* | -* | *-) echo "render.sh: service account '$sa' is not a DNS-1123 label" >&2; exit 1 ;;
+	esac
+done
 cat <<EOF
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

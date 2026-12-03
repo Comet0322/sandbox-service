@@ -142,8 +142,12 @@ type Client struct {
 	// Resolver marks a client that may only resolve a pod's address to its
 	// sandbox (GET /v1/resolve), for a gateway that identifies sandboxes by
 	// their network identity. It has no runtimes and no other endpoint.
-	Resolver bool     `json:"resolver"`
-	KeyHash  [32]byte `json:"-"`
+	Resolver bool `json:"resolver"`
+	// ResolveRuntimes limits a resolver to sandboxes of these runtimes;
+	// empty, it resolves every runtime. A gateway that fronts OMA's
+	// sandboxes alone should name only that runtime.
+	ResolveRuntimes []string `json:"resolve_runtimes"`
+	KeyHash         [32]byte `json:"-"`
 }
 
 // Runtime is one kind of sandbox.
@@ -410,7 +414,15 @@ func (c *Config) load() error {
 			if len(cl.Runtimes) > 0 || cl.DefaultRuntime != "" {
 				return fmt.Errorf("client %s: a resolver has no runtimes", name)
 			}
+			for _, rt := range cl.ResolveRuntimes {
+				if c.Runtimes[rt] == nil {
+					return fmt.Errorf("client %s: unknown resolve runtime %s", name, rt)
+				}
+			}
 			continue
+		}
+		if len(cl.ResolveRuntimes) > 0 {
+			return fmt.Errorf("client %s: resolve_runtimes is for a resolver", name)
 		}
 		if len(cl.Runtimes) == 0 {
 			return fmt.Errorf("client %s: no runtimes", name)

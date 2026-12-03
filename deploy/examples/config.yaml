@@ -42,7 +42,7 @@ clients:
   sandbox-manager: {key_file: /etc/sandbox-service-secrets/client-manager, runtimes: [multica-clean, multica-pool]}
   oma:             {key_file: /etc/sandbox-service-secrets/client-oma, runtimes: [oma], default_runtime: oma}
   # A gateway that identifies sandboxes by address: GET /v1/resolve only.
-  git-gateway:     {key_file: /etc/sandbox-service-secrets/client-git-gateway, resolver: true}
+  git-gateway:     {key_file: /etc/sandbox-service-secrets/client-git-gateway, resolver: true, resolve_runtimes: [oma]}
 
 runtimes:
   # Multica tasks: the stock daemon in the pod; execd beside it only for
