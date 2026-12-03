@@ -46,13 +46,15 @@ done
 gw=$(docker network inspect kind -f '{{range .IPAM.Config}}{{if .Gateway}}{{.Gateway}} {{end}}{{end}}' | tr ' ' '\n' | grep -m1 '\.')
 printf -- '- to: [{ipBlock: {cidr: %s/32}}]\n  ports: [{port: 8796, protocol: TCP}, {port: 8792, protocol: TCP}]\n' "$gw" >"$state/egress-host.yaml"
 for ns in sbx-a sbx-b; do
+	# The oma runtime's pods (sbx-b) run under their own service account.
+	SANDBOX_SERVICE_ACCOUNTS=$([ "$ns" = sbx-b ] && echo oma-sandbox || true) \
 	OBJECT_STORE_NAMESPACE=$svc EXTRA_EGRESS_FILE="$state/egress-host.yaml" "$root/deploy/namespace/render.sh" "$ns" "$svc" | kubectl apply -f - >/dev/null
 done
 sed "s|MANAGER_HOST|$gw|" "$here/multica-pod.yaml.in" >"$here/multica-pod.yaml"
 
 echo "== secrets"
 gen() { [ -s "$state/$1" ] || (umask 077 && openssl rand -hex "${2:-32}" >"$state/$1"); }
-for f in master-key payload-key client-e2e client-e2e-other client-oma client-manager postgres-password s3-secret-key; do gen "$f"; done
+for f in master-key payload-key client-e2e client-e2e-other client-oma client-manager client-resolver postgres-password s3-secret-key; do gen "$f"; done
 [ -s "$state/s3-access-key" ] || (umask 077 && echo "sandbox-$(openssl rand -hex 4)" >"$state/s3-access-key")
 (umask 077 && printf 'postgres://sandbox:%s@postgres.%s.svc:5432/sandbox?sslmode=disable' "$(cat "$state/postgres-password")" "$svc" >"$state/database-url")
 kubectl -n $svc create secret generic sandbox-dev-infra --dry-run=client -o yaml \
@@ -63,7 +65,7 @@ kubectl -n $svc create secret generic sandbox-service-secrets --dry-run=client -
 	--from-file=payload-key="$state/payload-key" --from-file=s3-access-key="$state/s3-access-key" \
 	--from-file=s3-secret-key="$state/s3-secret-key" --from-file=client-e2e="$state/client-e2e" \
 	--from-file=client-e2e-other="$state/client-e2e-other" --from-file=client-oma="$state/client-oma" \
-	--from-file=client-manager="$state/client-manager" | kubectl apply -f - >/dev/null
+	--from-file=client-manager="$state/client-manager" --from-file=client-resolver="$state/client-resolver" | kubectl apply -f - >/dev/null
 
 echo "== deploy"
 kubectl apply -k "$here" >/dev/null

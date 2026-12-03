@@ -5,7 +5,10 @@
 #   - the anchor Deployment (no replicas) the pods name as their owner;
 #   - NetworkPolicies: sandbox pods accept traffic only from the service's
 #     pods, and reach only DNS and the object store, plus what
-#     EXTRA_EGRESS_FILE adds (a YAML list of NetworkPolicy egress rules).
+#     EXTRA_EGRESS_FILE adds (a YAML list of NetworkPolicy egress rules);
+#   - the ServiceAccounts named in SANDBOX_SERVICE_ACCOUNTS (space separated),
+#     for runtimes whose pods carry their own identity in a mesh (a template's
+#     serviceAccountName). They hold no token and no permissions.
 #
 #   deploy/namespace/render.sh SANDBOX_NS SERVICE_NS | kubectl apply -f -
 #
@@ -87,3 +90,12 @@ fi
 if [ -n "${EXTRA_EGRESS_FILE:-}" ]; then
 	sed 's/^/    /' "$EXTRA_EGRESS_FILE"
 fi
+for sa in ${SANDBOX_SERVICE_ACCOUNTS:-}; do
+cat <<EOF
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: $sa, namespace: $ns}
+automountServiceAccountToken: false
+EOF
+done

@@ -529,3 +529,152 @@ func TestDeleteDuringOperations(t *testing.T) {
 	a.do("DELETE", "/sandboxes/"+sb.ID, nil)
 	gone(sb.ID)
 }
+
+// podIP reads a pod's address in ns.
+func podIP(t *testing.T, ns, pod string) string {
+	t.Helper()
+	return kubectl(t, "-n", ns, "get", "pod", pod, "-o", "jsonpath={.status.podIP}")
+}
+
+type resolved struct {
+	SandboxID      string            `json:"sandboxId"`
+	Client         string            `json:"client"`
+	Runtime        string            `json:"runtime"`
+	ServiceAccount string            `json:"serviceAccount"`
+	Namespace      string            `json:"namespace"`
+	Pod            string            `json:"pod"`
+	Metadata       map[string]string `json:"metadata"`
+	Generation     int               `json:"generation"`
+	State          string            `json:"state"`
+}
+
+func (c *client) resolve(ns, ip string) (*resolved, int) {
+	c.t.Helper()
+	code, out := c.do("GET", "/resolve?namespace="+ns+"&ip="+ip, nil)
+	var r resolved
+	_ = json.Unmarshal(out, &r)
+	return &r, code
+}
+
+// TestResolve: a gateway that knows only a caller's namespace and address
+// finds the sandbox; nothing that is not a Running sandbox's live pod does.
+func TestResolve(t *testing.T) {
+	a, _ := newClients(t)
+	keyR, keyOMA := os.Getenv("E2E_KEY_RESOLVER"), os.Getenv("E2E_KEY_OMA")
+	if keyR == "" || keyOMA == "" {
+		t.Skip("E2E_KEY_RESOLVER and E2E_KEY_OMA are not set (run test/e2e/run.sh)")
+	}
+	r := &client{t: t, key: keyR}
+	oma := &client{t: t, key: keyOMA}
+
+	// The keys do not cross over.
+	if code, _ := r.do("GET", "/sandboxes", nil); code != http.StatusForbidden {
+		t.Fatalf("resolver listed sandboxes: %d", code)
+	}
+	if code, _ := a.do("GET", "/resolve?namespace=sbx-a&ip=10.0.0.1", nil); code != http.StatusForbidden {
+		t.Fatalf("a runtime client resolved: %d", code)
+	}
+	for _, q := range []string{"", "?namespace=sbx-a", "?namespace=sbx-a&ip=nope", "?namespace=Bad_NS&ip=10.0.0.1"} {
+		if code, _ := r.do("GET", "/resolve"+q, nil); code != http.StatusBadRequest {
+			t.Fatalf("resolve%s: %d", q, code)
+		}
+	}
+
+	sb := a.create(map[string]any{"metadata": map[string]string{"oma-session-id": "sess-resolve"}})
+	run := a.wait(sb.ID, "Running", 60*time.Second)
+	ns, _ := run.Extensions["namespace"].(string)
+	pod1 := adminPod(t, sb.ID)
+	ip1 := podIP(t, ns, pod1)
+	got, code := r.resolve(ns, ip1)
+	if code != http.StatusOK || got.SandboxID != sb.ID || got.Client != "e2e" || got.Runtime != "generic" || got.Pod != pod1 ||
+		got.Metadata["oma-session-id"] != "sess-resolve" || got.State != "Running" || got.ServiceAccount != "default" {
+		t.Fatalf("resolve: %d %+v", code, got)
+	}
+	if _, code := r.resolve(ns, "10.255.255.254"); code != http.StatusNotFound {
+		t.Fatalf("unknown address: %d", code)
+	}
+	if other := map[string]string{"sbx-a": "sbx-b", "sbx-b": "sbx-a"}[ns]; other != "" {
+		if _, code := r.resolve(other, ip1); code != http.StatusNotFound {
+			t.Fatalf("address in another namespace: %d", code)
+		}
+	}
+
+	// A warm pod belongs to no sandbox.
+	warm := kubectl(t, "-n", ns, "get", "pods", "-l", "sandbox-service/runtime=generic", "-o",
+		`jsonpath={range .items[*]}{.metadata.name}{" "}{.status.podIP}{"\n"}{end}`)
+	for _, line := range strings.Split(warm, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && f[0] != pod1 && adminSandbox(t, f[0]) == "" {
+			if _, code := r.resolve(ns, f[1]); code != http.StatusNotFound {
+				t.Fatalf("warm pod %s resolved: %d", f[0], code)
+			}
+			break
+		}
+	}
+
+	// Paused: no pod, nothing resolves. Resumed: the new pod does, same id.
+	if code, out := a.do("POST", "/sandboxes/"+sb.ID+"/pause", nil); code != http.StatusAccepted {
+		t.Fatalf("pause: %d %s", code, out)
+	}
+	a.wait(sb.ID, "Paused", 2*time.Minute)
+	if _, code := r.resolve(ns, ip1); code != http.StatusNotFound {
+		t.Fatalf("paused sandbox resolved: %d", code)
+	}
+	if code, out := a.do("POST", "/sandboxes/"+sb.ID+"/resume", nil); code != http.StatusAccepted {
+		t.Fatalf("resume: %d %s", code, out)
+	}
+	res := a.wait(sb.ID, "Running", 3*time.Minute)
+	ns2, _ := res.Extensions["namespace"].(string)
+	pod2 := adminPod(t, sb.ID)
+	got2, code := r.resolve(ns2, podIP(t, ns2, pod2))
+	if code != http.StatusOK || got2.SandboxID != sb.ID || got2.Generation <= got.Generation || got2.Metadata["oma-session-id"] != "sess-resolve" {
+		t.Fatalf("resolve after resume: %d %+v (before %+v)", code, got2, got)
+	}
+	a.do("DELETE", "/sandboxes/"+sb.ID, nil)
+
+	// OMA's pods run under their own service account, and say so.
+	osb := oma.create(map[string]any{"image": map[string]string{"uri": omaImage(t)}, "entrypoint": []string{"tail", "-f", "/dev/null"}})
+	orun := oma.wait(osb.ID, "Running", 3*time.Minute)
+	ons, _ := orun.Extensions["namespace"].(string)
+	opod := adminPod(t, osb.ID)
+	if sa := kubectl(t, "-n", ons, "get", "pod", opod, "-o", "jsonpath={.spec.serviceAccountName}"); sa != "oma-sandbox" {
+		t.Fatalf("oma pod service account %q", sa)
+	}
+	ogot, code := r.resolve(ons, podIP(t, ons, opod))
+	if code != http.StatusOK || ogot.SandboxID != osb.ID || ogot.Client != "oma" || ogot.ServiceAccount != "oma-sandbox" {
+		t.Fatalf("resolve oma: %d %+v", code, ogot)
+	}
+	oma.do("DELETE", "/sandboxes/"+osb.ID, nil)
+}
+
+// adminSandbox reads which sandbox a pod is bound to, from the inventory.
+func adminSandbox(t *testing.T, pod string) string {
+	t.Helper()
+	raw := kubectl(t, "get", "--raw", "/api/v1/namespaces/sandbox-system/services/sandbox-service:admin/proxy/v1/admin/inventory")
+	var inv struct {
+		Pods []struct{ Name, SandboxID string } `json:"pods"`
+	}
+	_ = json.Unmarshal([]byte(raw), &inv)
+	for _, p := range inv.Pods {
+		if p.Name == pod {
+			return p.SandboxID
+		}
+	}
+	return "?"
+}
+
+// omaImage is the image of the oma runtime's template.
+func omaImage(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile("../../deploy/dev/oma-pod.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if f := strings.Fields(line); len(f) >= 2 && f[0] == "image:" {
+			return f[1]
+		}
+	}
+	t.Fatal("no image in oma-pod.yaml")
+	return ""
+}

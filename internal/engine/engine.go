@@ -65,6 +65,10 @@ func New(cfg *config.Config, st *store.Store, kc *kube.Client, keys *secret.Keys
 }
 
 // Nudge makes the loops look for work now instead of at their next tick.
+// PodLive reports whether the watch shows pod name as the only live pod of
+// the service in ns with this IP.
+func (e *Engine) PodLive(ns, name, ip string) bool { return e.kc.OnlyHolder(ns, name, ip) }
+
 func (e *Engine) Nudge() {
 	for _, ch := range e.nudges {
 		select {

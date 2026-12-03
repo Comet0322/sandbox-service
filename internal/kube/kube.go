@@ -118,6 +118,44 @@ func (c *Client) Get(ns, name string) *corev1.Pod {
 	return pd
 }
 
+// OnlyHolder reports whether pod name is, in the watch, a running pod of
+// the instance in ns with this IP, not being deleted, and whether no other
+// pod of the instance there has the IP. A dead pod's IP can be handed to a
+// new pod before the store hears of the death; this is the live check.
+func (c *Client) OnlyHolder(ns, name, ip string) bool {
+	l := c.listers[ns]
+	if l == nil {
+		return false
+	}
+	pods, err := l.Pods(ns).List(labels.Everything())
+	if err != nil {
+		return false
+	}
+	held := false
+	for _, pd := range pods {
+		if !hasIP(pd, ip) {
+			continue
+		}
+		if pd.Name != name || pd.DeletionTimestamp != nil || pd.Status.Phase != corev1.PodRunning {
+			return false
+		}
+		held = true
+	}
+	return held
+}
+
+func hasIP(pd *corev1.Pod, ip string) bool {
+	if pd.Status.PodIP == ip {
+		return true
+	}
+	for _, a := range pd.Status.PodIPs {
+		if a.IP == ip {
+			return true
+		}
+	}
+	return false
+}
+
 // List returns every pod of the instance, from the watch.
 func (c *Client) List() []*corev1.Pod {
 	var out []*corev1.Pod

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -28,6 +29,9 @@ const RouteTicketHeader = "Sandbox-Route-Token"
 
 type Engine interface {
 	Nudge()
+	// PodLive reports whether the watch shows pod name as the only live pod
+	// of the service in ns with this IP.
+	PodLive(ns, name, ip string) bool
 }
 
 type Server struct {
@@ -60,6 +64,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/snapshots", s.auth(s.listSnapshots))
 	mux.HandleFunc("GET /v1/snapshots/{id}", s.auth(s.getSnapshot))
 	mux.HandleFunc("DELETE /v1/snapshots/{id}", s.auth(s.deleteSnapshot))
+	mux.HandleFunc("GET /v1/resolve", s.resolverAuth(s.resolve))
 	mux.HandleFunc("/v1/", s.auth(func(w http.ResponseWriter, r *http.Request, _ string, _ *config.Client) {
 		writeErr(w, http.StatusNotImplemented, "NOT_IMPLEMENTED", r.Method+" "+r.URL.Path+" is not supported by this sandbox service")
 	}))
@@ -79,7 +84,31 @@ func (s *Server) auth(h handler) http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "a valid OPEN-SANDBOX-API-KEY is required")
 			return
 		}
+		if cl.Resolver {
+			writeErr(w, http.StatusForbidden, "FORBIDDEN", "a resolver may only use GET /v1/resolve")
+			return
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		h(w, r, name, cl)
+	}
+}
+
+// resolverAuth admits resolver clients only.
+func (s *Server) resolverAuth(h handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("OPEN-SANDBOX-API-KEY")
+		if key == "" {
+			key = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		}
+		name, cl := s.cfg.ClientByKey(key)
+		if key == "" || cl == nil {
+			writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "a valid OPEN-SANDBOX-API-KEY is required")
+			return
+		}
+		if !cl.Resolver {
+			writeErr(w, http.StatusForbidden, "FORBIDDEN", "only a resolver client may resolve")
+			return
+		}
 		h(w, r, name, cl)
 	}
 }
@@ -385,6 +414,68 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 	s.log.Info("sandbox requested", "audit", true, "sandbox", sb.ID, "client", client, "runtime", rt.Name, "restore", sb.RestoreSnapshot)
 	s.eng.Nudge()
 	writeJSON(w, http.StatusAccepted, s.sandboxJSON(got, true))
+}
+
+// ---- resolve ------------------------------------------------------------------
+
+type resolveJSON struct {
+	SandboxID      string            `json:"sandboxId"`
+	Client         string            `json:"client"`
+	Runtime        string            `json:"runtime"`
+	ServiceAccount string            `json:"serviceAccount"`
+	Namespace      string            `json:"namespace"`
+	Pod            string            `json:"pod"`
+	Metadata       map[string]string `json:"metadata"`
+	Generation     int               `json:"generation"`
+	State          string            `json:"state"`
+}
+
+// resolve answers which sandbox a pod address belongs to, for a gateway
+// that identifies callers by their network identity. Every call reads the
+// store and the watch afresh: pod IPs are reused. Only a Running sandbox
+// whose bound pod is, live, the only one with the address resolves; every
+// other case is 404, so a caller denies.
+func (s *Server) resolve(w http.ResponseWriter, r *http.Request, _ string, _ *config.Client) {
+	ns, rawIP := r.URL.Query().Get("namespace"), r.URL.Query().Get("ip")
+	addr, err := netip.ParseAddr(rawIP)
+	if err != nil || !validNamespace(ns) || addr.Zone() != "" {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "namespace and ip are required")
+		return
+	}
+	ip := addr.Unmap().String()
+	sb, err := s.st.SandboxAt(r.Context(), ns, ip)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && !s.eng.PodLive(ns, sb.Pod, ip)) {
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", "no running sandbox has this address")
+		return
+	}
+	if err != nil {
+		s.internal(w, "resolve", err)
+		return
+	}
+	out := resolveJSON{SandboxID: sb.ID, Client: sb.Client, Runtime: sb.Runtime, Namespace: sb.Namespace, Pod: sb.Pod,
+		Metadata: sb.Metadata, Generation: sb.Generation, State: sb.State}
+	if rt := s.cfg.Runtimes[sb.Runtime]; rt != nil {
+		out.ServiceAccount = rt.ServiceAccount
+	}
+	if out.Metadata == nil {
+		out.Metadata = map[string]string{}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, out)
+}
+
+// validNamespace: a DNS-1123 label, as Kubernetes names namespaces.
+func validNamespace(ns string) bool {
+	if ns == "" || len(ns) > 63 {
+		return false
+	}
+	for i, c := range ns {
+		alnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !alnum && (c != '-' || i == 0 || i == len(ns)-1) {
+			return false
+		}
+	}
+	return true
 }
 
 // ---- read, list, delete, metadata -----------------------------------------

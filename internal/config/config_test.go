@@ -148,3 +148,46 @@ func TestExamples(t *testing.T) {
 		}
 	}
 }
+
+// TestResolverAndServiceAccounts: a resolver has no runtimes and only
+// resolves; a named service account belongs to one runtime.
+func TestResolverAndServiceAccounts(t *testing.T) {
+	withSA := strings.Replace(goodTemplate, "spec:\n", "spec:\n  serviceAccountName: oma-sandbox\n", 1)
+	load := func(t *testing.T, clients, runtimes string) (*Config, error) {
+		t.Helper()
+		path := setup(t, withSA, "    template: pod.yaml\n    namespaces: [a]\n"+runtimes)
+		if err := os.WriteFile(filepath.Join(filepath.Dir(path), "key-r"), []byte("resolver-key-0123456789"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(path)
+		cfg := strings.Replace(string(raw), "clients:\n", "clients:\n"+clients, 1)
+		if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+	c, err := load(t, "  gw: {key_file: key-r, resolver: true}\n", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name, cl := c.ClientByKey("resolver-key-0123456789"); name != "gw" || !cl.Resolver {
+		t.Fatal("resolver client")
+	}
+	if c.Clients["a"].Resolver {
+		t.Fatal("a runtime client is not a resolver")
+	}
+	if sa := c.Runtimes["r1"].ServiceAccount; sa != "oma-sandbox" {
+		t.Fatalf("service account %q", sa)
+	}
+	if _, err := load(t, "  gw: {key_file: key-r, resolver: true, runtimes: [r1]}\n", ""); err == nil || !strings.Contains(err.Error(), "resolver has no runtimes") {
+		t.Fatalf("resolver with runtimes: %v", err)
+	}
+	if _, err := load(t, "", "  r2:\n    template: pod.yaml\n    namespaces: [b]\n"); err == nil || !strings.Contains(err.Error(), "share the service account oma-sandbox") {
+		t.Fatalf("shared service account: %v", err)
+	}
+	// Runtimes on the namespace's default account may share it.
+	c, err = Load(setup(t, goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n"))
+	if err != nil || c.Runtimes["r1"].ServiceAccount != "default" {
+		t.Fatalf("default account: %v", err)
+	}
+}

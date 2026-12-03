@@ -17,6 +17,7 @@ node=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="Int
 api=$node:30890
 forward svc/sandbox-gateway 18091:8081 & pids+=($!)
 for _ in $(seq 30); do curl -s -o /dev/null http://$api/v1/sandboxes && curl -s -o /dev/null http://127.0.0.1:18091/healthz && break; sleep 1; done
-export E2E_API=http://$api E2E_KEY=$(cat "$state/client-e2e") E2E_KEY_OTHER=$(cat "$state/client-e2e-other")
+export E2E_API=http://$api E2E_KEY=$(cat "$state/client-e2e") E2E_KEY_OTHER=$(cat "$state/client-e2e-other") \
+	E2E_KEY_RESOLVER=$(cat "$state/client-resolver") E2E_KEY_OMA=$(cat "$state/client-oma")
 cd "$root"
 go test -tags e2e -count=1 -timeout 40m -v ./test/e2e/ "$@"

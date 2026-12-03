@@ -22,6 +22,7 @@ clients:
   e2e-other: {key_file: /etc/sandbox-service-secrets/client-e2e-other, runtimes: [generic]}
   oma: {key_file: /etc/sandbox-service-secrets/client-oma, runtimes: [oma]}
   manager: {key_file: /etc/sandbox-service-secrets/client-manager, runtimes: [multica], default_runtime: multica}
+  resolver: {key_file: /etc/sandbox-service-secrets/client-resolver, resolver: true}
 runtimes:
   generic:
     template: generic-pod.yaml

@@ -139,7 +139,11 @@ type Client struct {
 	KeyFile        string   `json:"key_file"`
 	Runtimes       []string `json:"runtimes"`
 	DefaultRuntime string   `json:"default_runtime"`
-	KeyHash        [32]byte `json:"-"`
+	// Resolver marks a client that may only resolve a pod's address to its
+	// sandbox (GET /v1/resolve), for a gateway that identifies sandboxes by
+	// their network identity. It has no runtimes and no other endpoint.
+	Resolver bool     `json:"resolver"`
+	KeyHash  [32]byte `json:"-"`
 }
 
 // Runtime is one kind of sandbox.
@@ -169,13 +173,17 @@ type Runtime struct {
 	Snapshot     *Snapshot   `json:"snapshot"`
 	IdlePolicy   *IdlePolicy `json:"idle_policy"`
 
-	Name     string      `json:"-"`
-	Pod      *corev1.Pod `json:"-"`
-	Workload int         `json:"-"`
-	UID      int64       `json:"-"`
-	GID      int64       `json:"-"`
-	Hash     string      `json:"-"`
-	PortSet  []PortRange `json:"-"`
+	Name string      `json:"-"`
+	Pod  *corev1.Pod `json:"-"`
+	// ServiceAccount is the template's serviceAccountName ("default" when
+	// unset): the identity its pods carry in a mesh. A named one belongs to
+	// this runtime alone.
+	ServiceAccount string      `json:"-"`
+	Workload       int         `json:"-"`
+	UID            int64       `json:"-"`
+	GID            int64       `json:"-"`
+	Hash           string      `json:"-"`
+	PortSet        []PortRange `json:"-"`
 	// SnapshotMount is where the snapshot volume is mounted in the workload
 	// container.
 	SnapshotMount string `json:"-"`
@@ -366,10 +374,19 @@ func (c *Config) load() error {
 	if len(c.Runtimes) == 0 {
 		return errors.New("at least one runtime is required")
 	}
+	accounts := map[string]string{}
 	for name, r := range c.Runtimes {
 		r.Name = name
 		if err := c.loadRuntime(r, ns); err != nil {
 			return fmt.Errorf("runtime %s: %w", name, err)
+		}
+		// A gateway may trust a mesh identity to mean "a pod of this
+		// runtime", so a named service account is not shared.
+		if r.ServiceAccount != "default" {
+			if other, dup := accounts[r.ServiceAccount]; dup {
+				return fmt.Errorf("runtimes %s and %s share the service account %s", other, name, r.ServiceAccount)
+			}
+			accounts[r.ServiceAccount] = name
 		}
 	}
 	if len(c.Clients) == 0 {
@@ -389,6 +406,12 @@ func (c *Config) load() error {
 			return fmt.Errorf("clients %s and %s share a key", other, name)
 		}
 		seen[cl.KeyHash] = name
+		if cl.Resolver {
+			if len(cl.Runtimes) > 0 || cl.DefaultRuntime != "" {
+				return fmt.Errorf("client %s: a resolver has no runtimes", name)
+			}
+			continue
+		}
 		if len(cl.Runtimes) == 0 {
 			return fmt.Errorf("client %s: no runtimes", name)
 		}
@@ -570,6 +593,13 @@ func checkTemplate(r *Runtime) error {
 				return fmt.Errorf("container %s: added capabilities are refused", ct.Name)
 			}
 		}
+	}
+	if s.DeprecatedServiceAccount != "" && s.DeprecatedServiceAccount != s.ServiceAccountName {
+		return errors.New("serviceAccount is deprecated: set serviceAccountName")
+	}
+	r.ServiceAccount = s.ServiceAccountName
+	if r.ServiceAccount == "" {
+		r.ServiceAccount = "default"
 	}
 	r.Workload = -1
 	for i, ct := range s.Containers {

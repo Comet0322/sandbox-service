@@ -9,7 +9,8 @@ Pod Security `restricted`.
   snapshots), and every sandbox runs OpenSandbox's execd, unmodified. OMA's
   OpenSandbox adapter works against it as is for harnesses that run on the
   OMA host (the default `pi`); a harness inside the sandbox (Claude Code
-  through `acp-sandbox`) needs more (see the spec's open questions).
+  through `acp-sandbox`) needs the adapter's managed launch, which upstream
+  lacks (see the spec's open questions).
 - **Runtimes in YAML.** The operator defines each kind of sandbox: a pod
   template, the namespaces it may use, its warm pool, ports, which files a
   snapshot keeps, and where execd runs (beside the workload, or as its init).
@@ -19,6 +20,9 @@ Pod Security `restricted`.
   request and new sandboxes created from them.
 - **Idle auto-pause and wake on access**, for plain pods.
 - **Several namespaces**, filled in order, each with its own health.
+- **Identity by address.** A gateway in front of git or other services can
+  ask which sandbox a caller's pod address belongs to (`GET /v1/resolve`),
+  so sandboxes need no credential of their own.
 - **Highly available**: control and gateway roles, two replicas each, all
   state in Postgres.
 

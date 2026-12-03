@@ -37,8 +37,14 @@ after bumping the commit.
 ```bash
 OBJECT_STORE_CIDR=10.20.30.40/32 OBJECT_STORE_PORT=9000 \
 EXTRA_EGRESS_FILE=deploy/examples/egress-multica.yaml \
+SANDBOX_SERVICE_ACCOUNTS=oma-sandbox \
   deploy/namespace/render.sh team-a-sandboxes sandbox-system | kubectl apply -f -
 ```
+
+`SANDBOX_SERVICE_ACCOUNTS` creates the service accounts runtime templates
+name (`serviceAccountName`; the OMA example uses `oma-sandbox`), with no
+token and no permissions. They must exist before the service can create
+those pods.
 
 The bundle allows sandbox pods to receive traffic only from the service's
 pods, and to reach only DNS, the object store, and what `EXTRA_EGRESS_FILE`
@@ -69,10 +75,11 @@ openssl rand -hex 32 > master-key
 openssl rand -hex 32 > payload-key
 openssl rand -hex 32 > client-manager   # give this to the sandbox manager
 openssl rand -hex 32 > client-oma       # give this to OMA
+openssl rand -hex 32 > client-git-gateway   # give this to the git gateway
 kubectl -n sandbox-system create secret generic sandbox-service-secrets \
   --from-file=database-url --from-file=master-key --from-file=payload-key \
   --from-file=s3-access-key --from-file=s3-secret-key \
-  --from-file=client-manager --from-file=client-oma
+  --from-file=client-manager --from-file=client-oma --from-file=client-git-gateway
 ```
 
 `master-key` derives every token the service hands out; all replicas share
@@ -112,9 +119,42 @@ OMA must reach the gateway at `gateway_host` (the endpoints point there) on
 port 8081, including the stdio relay ports.
 
 This works for harnesses that run on the OMA host (the default `pi`). A
-harness inside the sandbox (Claude Code through `acp-sandbox`) does not yet:
-OMA launches it through a managed-process port its OpenSandbox adapter does
-not implement (OMA issue #582). See the spec's open questions.
+harness inside the sandbox (Claude Code through `acp-sandbox`) needs OMA to
+launch it through a managed-process port that upstream's OpenSandbox adapter
+does not implement (OMA issue #582); the fork branch
+`Comet0322/open-managed-agents` `feat/582-opensandbox-managed-launch` does.
+See the spec's open questions.
+
+**A gateway that identifies sandboxes by address** (for example a git
+gateway, so that sandboxes hold no git credential): give it a client with
+`resolver: true` and no runtimes. Its key opens only
+
+```
+GET /v1/resolve?namespace=<ns>&ip=<pod address>
+→ 200 {sandboxId, client, runtime, serviceAccount, namespace, pod, metadata, generation, state}
+```
+
+and every other endpoint answers it 403. Each call reads Postgres and the
+pod watch afresh (do not cache answers: pod addresses are reused). Only a
+`Running` sandbox whose bound pod is, live, the only pod of the service with
+that address resolves; a warm pod, a paused or pausing sandbox, a pod being
+deleted, or an address two pods claim, is 404. The caller should:
+
+- take the namespace and service account from the peer's mTLS identity and
+  the address from the connection, and require the account to equal
+  `serviceAccount` in the answer; a template's named service account
+  belongs to that runtime alone (the service refuses two runtimes sharing
+  one), so give OMA's runtime its own (`oma-sandbox`) and accept only it;
+- map the sandbox to its caller's work through `metadata`, which only the
+  owning client sets (OMA's adapter sends `oma-session-id`) and which never
+  reaches the pod.
+
+A resume keeps the sandbox ID and metadata with a new pod and address and
+a higher `generation`; a restore from a snapshot is a new sandbox. Any
+process in the sandbox shares its address, so scope what the gateway
+allows per sandbox tightly. The address is as trustworthy as the cluster's
+network: keep the namespace to the service's pods, and rely on the CNI's
+anti-spoofing and the mesh's mTLS.
 
 **sandbox-manager**: its client of this API (sandbox-manager repository).
 
