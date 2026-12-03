@@ -1,6 +1,7 @@
 # For OMA's OpenSandbox adapter: Node.js, sh and tail; commands run in /workspace;
-# the adapter keeps its platform files under /oma, which a non-root user can
-# create only on a volume.
+# the adapter keeps its platform files under /oma, and Environment Work
+# collects Session outputs from /mnt/session/outputs: a non-root user can
+# create either only on a volume.
 apiVersion: v1
 kind: Pod
 spec:
@@ -16,7 +17,8 @@ spec:
       workingDir: /workspace
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
       resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 1Gi}}
-      volumeMounts: [{name: work, mountPath: /workspace}, {name: oma, mountPath: /oma}]
+      volumeMounts: [{name: work, mountPath: /workspace}, {name: oma, mountPath: /oma}, {name: outputs, mountPath: /mnt/session/outputs}]
   volumes:
     - {name: work, emptyDir: {sizeLimit: 2Gi}}
     - {name: oma, emptyDir: {sizeLimit: 1Gi}}
+    - {name: outputs, emptyDir: {sizeLimit: 1Gi}}
