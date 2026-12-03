@@ -319,7 +319,7 @@ What the adapter sends and needs, and where the spec meets it:
 | `renew` on active use; `suspend` = renew, then `pause`; `resume` = `resume`, then renew | as OpenSandbox; the clock runs while paused |
 | `checkpoint` = `createSnapshot` polled to `Ready`; `restore` = `Sandbox.create({snapshotId})` | client snapshots and `snapshotId` |
 | commands in the image's `WORKDIR` or `/workspace`, probed with `pwd` | the template's `workingDir`, on a writable volume |
-| harness in the sandbox (`acp-sandbox`): a Node stdio relay on a random port 45000-64999 | the runtime's `ports` range |
+| stdio relays (`spawnDuplexProcess`): a Node relay on a random port 45000-64999 | the runtime's `ports` range |
 | env via per-command `envs`; git credentials scoped to `git` commands; vault placeholders substituted by OMA's own gateway | nothing of ours |
 
 OMA's own idle pause calls `pause` after its `idleMs`; our idle policy is not needed for it but may back it up. Acceptance: OMA's `test/opensandbox-certification.e2e.test.ts` against the kind deployment.
@@ -345,7 +345,7 @@ Each milestone ends with its kind scenarios green.
 
 1. Does the target cluster run Istio with the CNI plugin, and at which Pod Security level are its namespaces? Designed for `restricted`; the Istio objects are optional.
 2. Resume latency in the target cluster, with and without the image cached on the node; decides whether warm restore is needed.
-3. Does OMA's certification test use anything the SDK sends that this spec misses (diagnostics, metadata filters)? Run it in milestone 2.
+3. **A harness inside the sandbox (Claude Code through OMA's `acp-sandbox`) does not run through OMA's OpenSandbox adapter** (found by a spike at OMA b51ca89, 2026-12-04). OMA places an in-sandbox harness on Environment Work, which launches a runner through `SandboxPort.startManagedProcess` and refuses a sandbox without it ("Sandbox lacks safe native management launch", `packages/control-plane-node/src/lib/node-session-sandbox.ts`). Only OMA's E2B adapter implements it, with a trusted launcher under `/opt/oma-managed` in the template. Two ways, not chosen: (a) the OpenSandbox adapter gains the managed launch (OMA issue #582, open, no PR; it could be contributed); (b) OMA reaches this service through its E2B adapter, which needs an E2B-compatible API (`E2B_API_URL`, `E2B_SANDBOX_URL`). Either way the runtime's image needs more than execd: Node, OMA's `openma-acp-work-item` runner and the harness inventory (`OPENMA_ACP_HARNESSES`); and `PUBLIC_BASE_URL` of OMA must be reachable from the sandbox. The default `pi` harness (loop on the OMA host, tools in the sandbox) works today and is what `test/oma` proves.
 
 Settled: the manager checkpoints at a task's end through the API (`POST /sandboxes/{id}/snapshots`); no data classification applies to snapshots, retention is `paused_ttl` (12h first figure); `env` per create is honoured for what execd starts.
 

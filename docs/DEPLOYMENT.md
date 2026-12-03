@@ -109,7 +109,12 @@ SANDBOX_IMAGE=<the image in oma-pod.yaml>
 ```
 
 OMA must reach the gateway at `gateway_host` (the endpoints point there) on
-port 8081, including the stdio relay ports for harness-in-sandbox.
+port 8081, including the stdio relay ports.
+
+This works for harnesses that run on the OMA host (the default `pi`). A
+harness inside the sandbox (Claude Code through `acp-sandbox`) does not yet:
+OMA launches it through a managed-process port its OpenSandbox adapter does
+not implement (OMA issue #582). See the spec's open questions.
 
 **sandbox-manager**: its client of this API (sandbox-manager repository).
 

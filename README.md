@@ -7,7 +7,9 @@ Pod Security `restricted`.
 - **OpenSandbox-compatible API.** The lifecycle API follows OpenSandbox's
   spec (create, get, list, delete, pause, resume, renew, endpoints,
   snapshots), and every sandbox runs OpenSandbox's execd, unmodified. OMA's
-  OpenSandbox adapter works against it as is.
+  OpenSandbox adapter works against it as is for harnesses that run on the
+  OMA host (the default `pi`); a harness inside the sandbox (Claude Code
+  through `acp-sandbox`) needs more (see the spec's open questions).
 - **Runtimes in YAML.** The operator defines each kind of sandbox: a pod
   template, the namespaces it may use, its warm pool, ports, which files a
   snapshot keeps, and where execd runs (beside the workload, or as its init).
