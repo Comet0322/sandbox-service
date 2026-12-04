@@ -7,6 +7,15 @@ permissions:
 jobs:
   go:
     runs-on: ubuntu-latest
+    services:
+      # For the tests that run control replicas against a real database
+      # (internal/engine TestWarmStorm*). Trust auth: no password to keep.
+      postgres:
+        image: postgres:16
+        env: {POSTGRES_HOST_AUTH_METHOD: trust}
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -18,7 +27,14 @@ jobs:
       - name: vet
         run: go vet ./... && go vet -tags e2e ./test/...
       - name: test
-        run: go test -race ./...
+        env:
+          SANDBOX_TEST_POSTGRES: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+        run: |
+          rc=0; go test -race -timeout 20m -v ./... >/tmp/test.txt 2>&1 || rc=$?
+          grep -E '^(--- FAIL|FAIL|ok|panic)' /tmp/test.txt || true
+          [ "$rc" -eq 0 ] || { tail -200 /tmp/test.txt; exit "$rc"; }
+          # The warm pool tests must have run against the database, not skipped.
+          ! grep -q -- '--- SKIP: TestWarmStorm' /tmp/test.txt
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with: {python-version: "3.13"}
       - name: SDK contract (OpenSandbox Python SDK and Go SDK against the rendered responses)

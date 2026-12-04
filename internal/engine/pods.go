@@ -267,7 +267,8 @@ func (e *Engine) deleteSpare(ctx context.Context, p *store.Pod, why string) erro
 	return nil
 }
 
-// topUpWarm keeps each runtime's warm pool full and fresh.
+// topUpWarm keeps each runtime's warm pool full and fresh, one replica at a
+// time per runtime (an advisory lock).
 func (e *Engine) topUpWarm(ctx context.Context) error {
 	names := make([]string, 0, len(e.cfg.Runtimes))
 	for n := range e.cfg.Runtimes {
@@ -281,19 +282,11 @@ func (e *Engine) topUpWarm(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			fresh := 0
-			for _, p := range live(all) {
-				if p.Runtime != name || p.SandboxID != "" {
-					continue
-				}
-				stale := p.Hash != rt.Hash || (p.Phase == store.PodReady && time.Since(p.CreatedAt) > rt.WarmMaxAgeOr())
-				if stale {
-					_ = e.deleteSpare(ctx, p, "warm pod replaced")
-					continue
-				}
-				fresh++
+			plan := planWarm(rt, all, time.Now())
+			for _, p := range plan.replace {
+				_ = e.deleteSpare(ctx, p, "warm pod replaced")
 			}
-			for i := fresh; i < rt.WarmCount(); i++ {
+			for range plan.create {
 				if _, err := e.newPod(ctx, rt, "", 0, "", ""); err != nil {
 					if !errors.Is(err, errNoRoom) {
 						return err
@@ -308,6 +301,56 @@ func (e *Engine) topUpWarm(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// warmPlan is what one round of topUpWarm does to a runtime's pool.
+type warmPlan struct {
+	replace []*store.Pod // unbound pods to delete, at most what maxUnavailable leaves room for
+	create  int          // warm pods to create
+}
+
+// planWarm decides a round for the runtime from every pod row:
+//
+//   - A warm pod is stale when another pod hash made it or it is older than
+//     warm_max_age; stale pods are replaced oldest first, while fewer than
+//     max_unavailable warm pods are unavailable (starting, or deleting).
+//   - Pods are created while the fresh ones are fewer than warm and the
+//     runtime's pods, deleting ones included, fewer than max: a deleted pod
+//     holds its place until Kubernetes has it gone.
+func planWarm(rt *config.Runtime, all []*store.Pod, now time.Time) warmPlan {
+	var stale []*store.Pod
+	total, fresh, unavailable := 0, 0, 0
+	for _, p := range all {
+		if p.Runtime != rt.Name {
+			continue
+		}
+		total++
+		if p.SandboxID != "" {
+			continue
+		}
+		switch {
+		case p.Phase == store.PodDeleting:
+			unavailable++
+		case p.Hash != rt.Hash || (p.Phase == store.PodReady && now.Sub(p.CreatedAt) > rt.WarmMaxAgeOr()):
+			stale = append(stale, p)
+		default:
+			fresh++
+			if p.Phase == store.PodStarting {
+				unavailable++
+			}
+		}
+	}
+	var plan warmPlan
+	sort.Slice(stale, func(i, j int) bool { return stale[i].CreatedAt.Before(stale[j].CreatedAt) })
+	for _, p := range stale {
+		if unavailable >= rt.MaxUnavailableCount() {
+			break
+		}
+		plan.replace = append(plan.replace, p)
+		unavailable++
+	}
+	plan.create = max(0, min(rt.WarmCount()-fresh, rt.Max-total))
+	return plan
 }
 
 // reconcilePods follows every pod against Kubernetes: starting pods become
@@ -338,6 +381,16 @@ func (e *Engine) reconcilePods(ctx context.Context) error {
 
 func (e *Engine) reconcilePod(ctx context.Context, p *store.Pod) {
 	kp := e.kc.Get(p.Namespace, p.Name)
+	if kp != nil && kp.DeletionTimestamp != nil && p.Phase != store.PodDeleting {
+		// The row was read before a replica (this one or another) chose to
+		// delete the pod: read it again rather than count the deletion as
+		// the pod failing.
+		cur, err := e.st.GetPod(ctx, p.Name)
+		if err != nil {
+			return
+		}
+		p = cur
+	}
 	age := time.Since(p.CreatedAt)
 	rt := e.runtime(p.Runtime)
 	fail := func(f kube.Failure) {
