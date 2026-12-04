@@ -139,7 +139,7 @@ Changing a runtime applies to pods created afterwards. Warm pods of an old templ
 
 ## API
 
-HTTP/JSON under `/v1`, following OpenSandbox's lifecycle spec 0.1.0 where v1 implements it. The spec, with our extensions marked, lives in `api/sandbox-lifecycle.yml` and is versioned; clients pin a version.
+HTTP/JSON under `/v1`, following OpenSandbox's lifecycle spec 0.1.0 where v1 implements it. The spec's response schemas live in `api/opensandbox` (extracted from upstream), every response is checked against them, and OpenSandbox's SDKs are run against the service (`test/sdk`); clients pin a version.
 
 Authentication: `OPEN-SANDBOX-API-KEY: <key>` as in OpenSandbox. A key identifies a client; a client sees only its own sandboxes and snapshots and creates only its runtimes.
 
@@ -156,7 +156,7 @@ Choosing the runtime: `extensions.runtime`, else the client's `default_runtime`.
 | Endpoint | v1 |
 | --- | --- |
 | `POST /sandboxes` | Yes, fields as above; `timeout`, `metadata`, `lifecycle.idlePolicy`, `lifecycle.renewalPolicy` honoured. Returns `202` with the sandbox `Pending`. When the runtime declares a credential, `extensions.credential` on the create response and on `GET` carries the current pod's value. Header `Idempotency-Key` (extension): the same key from the same client within 24h returns the same sandbox, credential included. |
-| `GET /sandboxes`, `GET /sandboxes/{id}` | Yes. Filter by state and metadata. `extensions.namespace`, `extensions.generation`, `extensions.runtime` added. |
+| `GET /sandboxes`, `GET /sandboxes/{id}` | Yes. Filter by state and metadata. `extensions.namespace`, `extensions.generation`, `extensions.runtime` added, all strings (`extensions` is a map of strings in the spec). |
 | `DELETE /sandboxes/{id}` | Yes. `204`; `Stopping`, then `404` once the pod and snapshot are gone. |
 | `PATCH /sandboxes/{id}/metadata` | Yes |
 | `POST /sandboxes/{id}/pause` | Yes. `202`; `Pausing` → `Paused`. |

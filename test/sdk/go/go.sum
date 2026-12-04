@@ -1,0 +1,4 @@
+github.com/alibaba/OpenSandbox/sdks/sandbox/go v1.3.0 h1:w02MTeS/svnFt7hF/j6HDSo5J/815RSmFkM2KX8E9ow=
+github.com/alibaba/OpenSandbox/sdks/sandbox/go v1.3.0/go.mod h1:c3C+dMDq0EdnZAgui4ot4hiZhQKUb57/tK97TQO5aHk=
+golang.org/x/sync v0.7.0 h1:YsImfSBoP9QPYL0xyKJPq0gcaJdG3rInoqxTWbfQu9M=
+golang.org/x/sync v0.7.0/go.mod h1:Czt+wKu1gCyEFDUtn0jG5QVvpJ6rzVqr5aXyt9drQfk=

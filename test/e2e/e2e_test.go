@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -44,7 +45,7 @@ type sandbox struct {
 		Reason  string `json:"reason"`
 		Message string `json:"message"`
 	} `json:"status"`
-	Extensions map[string]any    `json:"extensions"`
+	Extensions map[string]string `json:"extensions"`
 	Metadata   map[string]string `json:"metadata"`
 	ExpiresAt  string            `json:"expiresAt"`
 }
@@ -214,10 +215,10 @@ func TestCreateFromWarmPool(t *testing.T) {
 	got := a.wait(sb.ID, "Running", 60*time.Second)
 	t.Logf("PASS-INFO: Running %s after create", time.Since(start).Round(time.Millisecond))
 	ns := got.Extensions["namespace"]
-	if ns == "sbx-c" || ns == nil {
+	if ns == "sbx-c" || ns == "" {
 		t.Fatalf("placed in %v; sbx-c has no RBAC and must be skipped", ns)
 	}
-	if got.Extensions["credential"] == nil {
+	if got.Extensions["credential"] == "" {
 		t.Fatal("no credential for a runtime that declares one")
 	}
 	if got.Metadata["test"] != "warm" {
@@ -382,7 +383,7 @@ func TestSnapshotPauseResume(t *testing.T) {
 	if pod2 := adminPod(t, sb.ID); pod2 == pod1 || pod2 == "" {
 		t.Fatalf("resume reused pod %s", pod1)
 	}
-	if res.Extensions["generation"].(float64) < 2 || res.Extensions["credential"] == cred1 {
+	if gen, _ := strconv.Atoi(res.Extensions["generation"]); gen < 2 || res.Extensions["credential"] == cred1 {
 		t.Fatalf("resume kept generation or credential: %v", res.Extensions)
 	}
 	out2 := a.run(sb.ID, check)
@@ -452,7 +453,7 @@ func TestPodLost(t *testing.T) {
 	a, _ := newClients(t)
 	sb := a.create(nil)
 	run := a.wait(sb.ID, "Running", 60*time.Second)
-	ns := run.Extensions["namespace"].(string)
+	ns := run.Extensions["namespace"]
 	pod := adminPod(t, sb.ID)
 	kubectl(t, "-n", ns, "delete", "pod", pod, "--wait=false")
 	got := a.wait(sb.ID, "Failed", 60*time.Second)
@@ -471,7 +472,7 @@ func TestSoftCapSpill(t *testing.T) {
 	seen := map[string]int{}
 	for _, id := range ids {
 		s := a.wait(id, "Running", 3*time.Minute)
-		seen[s.Extensions["namespace"].(string)]++
+		seen[s.Extensions["namespace"]]++
 	}
 	if seen["sbx-b"] == 0 || seen["sbx-c"] != 0 {
 		t.Fatalf("placement %v: sbx-a has a soft cap of 4, sbx-c no RBAC", seen)
@@ -582,7 +583,7 @@ func TestResolve(t *testing.T) {
 
 	sb := a.create(map[string]any{"metadata": map[string]string{"oma-session-id": "sess-resolve"}})
 	run := a.wait(sb.ID, "Running", 60*time.Second)
-	ns, _ := run.Extensions["namespace"].(string)
+	ns := run.Extensions["namespace"]
 	pod1 := adminPod(t, sb.ID)
 	ip1 := podIP(t, ns, pod1)
 	got, code := r.resolve(ns, ip1)
@@ -624,7 +625,7 @@ func TestResolve(t *testing.T) {
 		t.Fatalf("resume: %d %s", code, out)
 	}
 	res := a.wait(sb.ID, "Running", 3*time.Minute)
-	ns2, _ := res.Extensions["namespace"].(string)
+	ns2 := res.Extensions["namespace"]
 	pod2 := adminPod(t, sb.ID)
 	got2, code := r.resolve(ns2, podIP(t, ns2, pod2))
 	if code != http.StatusOK || got2.SandboxID != sb.ID || got2.Generation <= got.Generation || got2.Metadata["oma-session-id"] != "sess-resolve" {
@@ -635,7 +636,7 @@ func TestResolve(t *testing.T) {
 	// OMA's pods run under their own service account, and say so.
 	osb := oma.create(map[string]any{"image": map[string]string{"uri": omaImage(t)}, "entrypoint": []string{"tail", "-f", "/dev/null"}})
 	orun := oma.wait(osb.ID, "Running", 3*time.Minute)
-	ons, _ := orun.Extensions["namespace"].(string)
+	ons := orun.Extensions["namespace"]
 	opod := adminPod(t, osb.ID)
 	if sa := kubectl(t, "-n", ons, "get", "pod", opod, "-o", "jsonpath={.spec.serviceAccountName}"); sa != "oma-sandbox" {
 		t.Fatalf("oma pod service account %q", sa)

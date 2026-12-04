@@ -115,6 +115,12 @@ func (s *Server) resolverAuth(h handler) http.HandlerFunc {
 }
 
 // ---- JSON shapes ----------------------------------------------------------
+//
+// Every response body is one of these types; api/opensandbox holds the
+// schemas of OpenSandbox's spec they must match, and schema_test.go checks
+// them. The spec's extensions are a map of strings: they are typed
+// map[string]string here so a number can never slip into one again (it
+// broke OpenSandbox's Python SDK, whose models are strict).
 
 type status struct {
 	State            string `json:"state"`
@@ -133,7 +139,7 @@ type sandboxJSON struct {
 	SnapshotID string            `json:"snapshotId,omitempty"`
 	Status     status            `json:"status"`
 	Metadata   map[string]string `json:"metadata"`
-	Extensions map[string]any    `json:"extensions"`
+	Extensions map[string]string `json:"extensions"`
 	Entrypoint []string          `json:"entrypoint"`
 	ExpiresAt  string            `json:"expiresAt,omitempty"`
 	CreatedAt  string            `json:"createdAt"`
@@ -147,7 +153,7 @@ func (s *Server) sandboxJSON(sb *store.Sandbox, withCredential bool) sandboxJSON
 		ID:         sb.ID,
 		Status:     status{State: sb.State, Reason: sb.Reason, Message: sb.Message, LastTransitionAt: ts(sb.TransitionAt)},
 		Metadata:   sb.Metadata,
-		Extensions: map[string]any{"runtime": sb.Runtime, "generation": sb.Generation},
+		Extensions: map[string]string{"runtime": sb.Runtime, "generation": strconv.Itoa(sb.Generation)},
 		Entrypoint: []string{},
 		CreatedAt:  ts(sb.CreatedAt),
 	}
@@ -170,27 +176,55 @@ func (s *Server) sandboxJSON(sb *store.Sandbox, withCredential bool) sandboxJSON
 	return out
 }
 
+// snapshotJSON carries extensions (runtime, sizeBytes, expiresAt) though the
+// spec's Snapshot has none and allows no other property: a deviation the
+// SDKs tolerate (they ignore unknown snapshot fields), listed in
+// schema_test.go.
 type snapshotJSON struct {
-	ID         string         `json:"id"`
-	SandboxID  string         `json:"sandboxId"`
-	Name       string         `json:"name,omitempty"`
-	Mode       string         `json:"mode"`
-	Status     status         `json:"status"`
-	CreatedAt  string         `json:"createdAt"`
-	Extensions map[string]any `json:"extensions,omitempty"`
+	ID         string            `json:"id"`
+	SandboxID  string            `json:"sandboxId"`
+	Name       string            `json:"name,omitempty"`
+	Mode       string            `json:"mode"`
+	Status     status            `json:"status"`
+	CreatedAt  string            `json:"createdAt"`
+	Extensions map[string]string `json:"extensions,omitempty"`
 }
 
 func snapJSON(sn *store.Snapshot) snapshotJSON {
 	out := snapshotJSON{ID: sn.ID, SandboxID: sn.SandboxID, Name: sn.Name, Mode: "full",
 		Status:    status{State: sn.State, Reason: sn.Reason, Message: sn.Message, LastTransitionAt: ts(sn.TransitionAt)},
-		CreatedAt: ts(sn.CreatedAt), Extensions: map[string]any{"runtime": sn.Runtime}}
+		CreatedAt: ts(sn.CreatedAt), Extensions: map[string]string{"runtime": sn.Runtime}}
 	if sn.Size != nil {
-		out.Extensions["sizeBytes"] = *sn.Size
+		out.Extensions["sizeBytes"] = strconv.FormatInt(*sn.Size, 10)
 	}
 	if sn.ExpiresAt != nil {
 		out.Extensions["expiresAt"] = ts(*sn.ExpiresAt)
 	}
 	return out
+}
+
+type listSandboxesJSON struct {
+	Items      []sandboxJSON `json:"items"`
+	Pagination pagination    `json:"pagination"`
+}
+
+type listSnapshotsJSON struct {
+	Items      []snapshotJSON `json:"items"`
+	Pagination pagination     `json:"pagination"`
+}
+
+type renewJSON struct {
+	ExpiresAt string `json:"expiresAt"`
+}
+
+type endpointJSON struct {
+	Endpoint string            `json:"endpoint"`
+	Headers  map[string]string `json:"headers,omitempty"`
+}
+
+type errorJSON struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 type pagination struct {
@@ -228,7 +262,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, code int, kind, msg string) {
-	writeJSON(w, code, map[string]string{"code": kind, "message": msg})
+	writeJSON(w, code, errorJSON{Code: kind, Message: msg})
 }
 
 func (s *Server) internal(w http.ResponseWriter, what string, err error) {
@@ -261,7 +295,10 @@ type createRequest struct {
 	} `json:"credentialProxy"`
 	SecureAccess bool            `json:"secureAccess"`
 	Volumes      json.RawMessage `json:"volumes"`
-	Extensions   map[string]any  `json:"extensions"`
+	// Extensions is a map of strings in the spec; it is read leniently (any
+	// JSON values), and only "runtime", a string, is used. Responses are
+	// strict.
+	Extensions map[string]any `json:"extensions"`
 }
 
 func present(raw json.RawMessage) bool {
@@ -540,7 +577,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request, client string, _ *
 	for _, sb := range sbs {
 		items = append(items, s.sandboxJSON(sb, false))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "pagination": pages(page, size, total)})
+	writeJSON(w, http.StatusOK, listSandboxesJSON{Items: items, Pagination: pages(page, size, total)})
 }
 
 func (s *Server) delete(w http.ResponseWriter, r *http.Request, client string, _ *config.Client) {
@@ -673,7 +710,7 @@ func (s *Server) renew(w http.ResponseWriter, r *http.Request, client string, _ 
 		writeErr(w, http.StatusConflict, "CONFLICT", "the sandbox is stopping")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"expiresAt": ts(at)})
+	writeJSON(w, http.StatusOK, renewJSON{ExpiresAt: ts(at)})
 }
 
 // ---- endpoints ----------------------------------------------------------------
@@ -701,10 +738,14 @@ func (s *Server) endpoint(w http.ResponseWriter, r *http.Request, client string,
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "port "+r.PathValue("port")+" is not open in runtime "+sb.Runtime)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"endpoint": s.cfg.GatewayHost + "/sandboxes/" + sb.ID + "/port/" + strconv.Itoa(port),
-		"headers":  map[string]string{RouteTicketHeader: s.keys.Route(client, sb.ID, port)},
-	})
+	writeJSON(w, http.StatusOK, s.endpointJSON(client, sb.ID, port))
+}
+
+func (s *Server) endpointJSON(client, id string, port int) endpointJSON {
+	return endpointJSON{
+		Endpoint: s.cfg.GatewayHost + "/sandboxes/" + id + "/port/" + strconv.Itoa(port),
+		Headers:  map[string]string{RouteTicketHeader: s.keys.Route(client, id, port)},
+	}
 }
 
 // ---- snapshots ---------------------------------------------------------------
@@ -727,7 +768,7 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request, client s
 	}
 	rt := s.cfg.Runtimes[sb.Runtime]
 	if rt == nil || rt.Snapshot == nil {
-		writeErr(w, http.StatusNotImplemented, "NOT_IMPLEMENTED", "runtime "+sb.Runtime+" keeps no snapshot")
+		writeErr(w, http.StatusConflict, "CONFLICT", "runtime "+sb.Runtime+" keeps no snapshot")
 		return
 	}
 	if sb.State != store.Running {
@@ -774,7 +815,7 @@ func (s *Server) listSnapshots(w http.ResponseWriter, r *http.Request, client st
 	for _, sn := range sns {
 		items = append(items, snapJSON(sn))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "pagination": pages(page, size, total)})
+	writeJSON(w, http.StatusOK, listSnapshotsJSON{Items: items, Pagination: pages(page, size, total)})
 }
 
 func (s *Server) deleteSnapshot(w http.ResponseWriter, r *http.Request, client string, _ *config.Client) {
