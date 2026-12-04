@@ -1,13 +1,18 @@
-# OpenSandbox's execd, unmodified, built from a pinned commit, in a small
-# image with the tools the service's snapshot and restore scripts use (GNU
-# tar with zstd, curl). Bump OPENSANDBOX_COMMIT deliberately and scan the
-# result before use.
-ARG OPENSANDBOX_COMMIT=cc347f369d2161f7e7cdd88447ef179014a4046f
+# OpenSandbox's execd, built from the security fork; see SECURITY-FORK.md
+# there. The fork is upstream (here 4ecb90c0a) plus fixes for the company's
+# scanners (flawfinder, gosec G101) that rename identifiers and harden the
+# native launcher; env names, headers and wire strings are upstream's. Built
+# from a pinned commit, in a small image with the tools the service's
+# snapshot and restore scripts use (GNU tar with zstd, curl). Bump
+# OPENSANDBOX_COMMIT deliberately and scan the result before use.
+ARG OPENSANDBOX_REPO=https://github.com/Comet0322/OpenSandbox.git
+ARG OPENSANDBOX_COMMIT=475b999d7e30f1ea2b7bb3937140fcb6eb06c455
 
 FROM golang:1.27.4 AS build
+ARG OPENSANDBOX_REPO
 ARG OPENSANDBOX_COMMIT
 WORKDIR /src
-RUN git init -q . && git remote add origin https://github.com/alibaba/OpenSandbox.git \
+RUN git init -q . && git remote add origin "$OPENSANDBOX_REPO" \
 	&& git fetch -q --depth 1 origin "$OPENSANDBOX_COMMIT" && git checkout -q FETCH_HEAD
 WORKDIR /src/components/execd
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/execd .

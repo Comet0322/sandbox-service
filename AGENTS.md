@@ -14,7 +14,7 @@ Its first callers live elsewhere: the sandbox manager (`../sandbox-manager`, Mul
 
 - The service knows no caller. No Multica, task, issue, session or OMA concept appears in its code, API or configuration; caller-specific knowledge (which paths to snapshot, which env var carries a credential) lives in the operator's runtime YAML.
 - The API follows OpenSandbox's lifecycle spec (0.1.0) for what v1 implements; the spec's API section lists what differs. Do not add an endpoint OpenSandbox has under another shape.
-- execd is OpenSandbox's, unmodified, built from a pinned commit. Changes we need go upstream or around it, never into a fork.
+- execd is OpenSandbox's, built from the security fork (`Comet0322/OpenSandbox`, `security/main-<upstream sha>`) at a pinned commit in `Dockerfile.execd`. The fork carries only fixes for the company's scanners (its `SECURITY-FORK.md`); any other change we need goes upstream or around execd, never into the fork.
 - No caller metadata on pods: anyone who reads pods in a shared namespace would see it.
 - No token, credential or presigned URL in logs, audit lines or errors.
 

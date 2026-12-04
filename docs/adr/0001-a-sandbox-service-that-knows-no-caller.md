@@ -21,3 +21,14 @@ The sandbox manager created pods for Multica tasks through its own `internal/san
 - sandbox-manager's `internal/sandbox` moves here; the manager keeps a client.
 - Each caller's end-to-end checks deploy a pinned version of this service.
 - execd's code (about 35,000 lines of Go) is scanned and bumped here, apart from the callers' releases.
+
+## Update (2026-12-04)
+
+execd is now built from a security fork of OpenSandbox
+(`Comet0322/OpenSandbox`, `security/main-<upstream sha>`, pinned in
+`Dockerfile.execd`), because the company's scanners reject upstream's
+(flawfinder exec and sscanf in the native launcher, gosec G101 identifiers).
+The fork carries only those fixes; behaviour and the wire protocol are
+upstream's. "Unmodified" above meant no changes of ours; that still holds for
+everything but scanner fixes.
+

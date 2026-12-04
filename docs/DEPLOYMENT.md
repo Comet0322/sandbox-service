@@ -28,8 +28,12 @@ docker push registry.example.internal/sandbox-service:v1
 docker push registry.example.internal/sandbox-execd:v1
 ```
 
-`Dockerfile.execd` builds OpenSandbox's execd, unmodified, from the commit
-pinned in its `OPENSANDBOX_COMMIT`. Scan both images before use, and again
+`Dockerfile.execd` builds OpenSandbox's execd from the security fork
+(`Comet0322/OpenSandbox`, branch `security/main-<upstream sha>`), at the
+commit pinned in its `OPENSANDBOX_COMMIT`. The fork is upstream plus fixes
+for flawfinder and gosec G101 only (renamed Go identifiers, a hardened
+native launcher; env names, headers and wire strings unchanged); its
+`SECURITY-FORK.md` lists them and how to replay them on a newer upstream. Scan both images before use, and again
 after bumping the commit.
 
 ## 2. Prepare each sandbox namespace
