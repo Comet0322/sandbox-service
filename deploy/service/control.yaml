@@ -5,12 +5,14 @@ metadata:
   labels: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: control}
 spec:
   replicas: 2
-  # Recreate: deploying v0.2.0 over v0.1.0 must not run both at once (the
-  # old one reads runtimes from its own file and fights over the warm
-  # pools, docs/adr/0004). Once every replica runs v0.2.0 or later, an
-  # overlay may switch to a rolling update (docs/DEPLOYMENT.md "4. Deploy").
-  # Recreate costs 10-40 s without control; the gateway keeps forwarding.
-  strategy: {type: Recreate}
+  # A rolling update, one new replica at a time, never fewer ready than
+  # replicas: the API stays up through a rollout, and every replica (old and
+  # new) runs the runtime set stored in Postgres, so the warm pools move once
+  # (docs/adr/0005). Not from v0.1.0: it reads runtimes from its own file;
+  # upgrade it with Recreate (docs/DEPLOYMENT.md "Upgrading from v0.1.0").
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
   selector:
     matchLabels: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: control}
   template:
@@ -28,7 +30,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: control
-          image: sandbox-service:v0.2.0
+          image: sandbox-service:v0.3.0
           args: ["-role", "control", "-config", "/etc/sandbox-service/config.yaml"]
           ports:
             - {name: api, containerPort: 8080}

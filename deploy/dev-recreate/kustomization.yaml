@@ -1,0 +1,15 @@
+# The kind environment with control on Recreate (CONTROL_RECREATE=1
+# deploy/dev/up.sh): to upgrade an environment that runs v0.1.0, which must
+# never run beside a later version (docs/DEPLOYMENT.md "Upgrading from
+# v0.1.0"). The same override, in a real overlay, is removed after that
+# upgrade.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../dev
+patches:
+  - target: {kind: Deployment, name: sandbox-service}
+    patch: |-
+      - op: replace
+        path: /spec/strategy
+        value: {type: Recreate}
