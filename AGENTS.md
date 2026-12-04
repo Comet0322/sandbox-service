@@ -13,16 +13,22 @@ Its first callers live elsewhere: the sandbox manager (`../sandbox-manager`, Mul
 ## Boundaries
 
 - The service knows no caller. No Multica, task, issue, session or OMA concept appears in its code, API or configuration; caller-specific knowledge (which paths to snapshot, which env var carries a credential) lives in the operator's runtime YAML.
-- The API follows OpenSandbox's lifecycle spec (0.1.0) for what v1 implements; the spec's API section lists what differs. Do not add an endpoint OpenSandbox has under another shape.
+- The API follows OpenSandbox's lifecycle spec (0.1.0) for what v1 implements; the spec's API section and DEPLOYMENT.md "API compatibility" list what differs. Do not add an endpoint OpenSandbox has under another shape. Response bodies are typed structs, `extensions` a `map[string]string`; a new response goes into `internal/api/schema_test.go`.
 - execd is OpenSandbox's, built from the security fork (`Comet0322/OpenSandbox`, `security/main-<upstream sha>`) at a pinned commit in `Dockerfile.execd`. The fork carries only fixes for the company's scanners (its `SECURITY-FORK.md`); any other change we need goes upstream or around execd, never into the fork.
 - No caller metadata on pods: anyone who reads pods in a shared namespace would see it.
 - No token, credential or presigned URL in logs, audit lines or errors.
 
 ## Checks
 
-- `gofmt -l .` empty, `go vet ./...`, `go test -race ./...`.
-- In the kind cluster `sandbox-dev`: `deploy/dev/up.sh`, then `test/e2e/run.sh` (generic workloads, no Multica, about 4 minutes) and `OMA_REPO=... test/oma/run.sh` (OMA's adapter).
+- `gofmt -l .` empty, `go vet ./...`, `go test -race ./...`, `test/sdk/fake.sh` (OpenSandbox's Python and Go SDKs parse every response; `internal/api/schema_test.go` checks them against the spec in `api/opensandbox`).
+- In the kind cluster `sandbox-dev`: `deploy/dev/up.sh`, then `test/e2e/run.sh` (generic workloads, no Multica, about 5 minutes), `test/sdk/run.sh` (OpenSandbox's SDKs) and `OMA_REPO=... test/oma/run.sh` (OMA's adapter).
 - Before pushing: the `security-scan` skill (user-level) with its findings triaged.
+- The project's verification skill, `.claude/skills/verify-sandbox-service`, drives the kind checks above and maps each feature to its proof.
+
+## Releases
+
+- `CHANGELOG.md` records every version: what changed, the execd and Go pins, migrations, and whether control must be deployed with `Recreate`.
+- `docs/RELEASE.md` is the checklist for a release: checks, kind runs, the security scan, records, the tag and the images. Tags are `vX.Y.Z`; never move or force-push one.
 - Leave no pod, sandbox, service or port-forward running after a manual run (`deploy/dev/down.sh` removes the environment).
 
 ## Agent skills

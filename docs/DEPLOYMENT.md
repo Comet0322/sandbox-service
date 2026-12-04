@@ -21,20 +21,46 @@ passes Pod Security `restricted` if the template does.
 
 ## 1. Build the images
 
+Build from a release tag (see [CHANGELOG.md](../CHANGELOG.md)); both images
+carry the release's version as their tag:
+
 ```bash
-docker build -t registry.example.internal/sandbox-service:v1 .
-docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v1 .
-docker push registry.example.internal/sandbox-service:v1
-docker push registry.example.internal/sandbox-execd:v1
+git checkout v0.1.0
+docker build -t registry.example.internal/sandbox-service:v0.1.0 .
+docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.1.0 .
+docker push registry.example.internal/sandbox-service:v0.1.0
+docker push registry.example.internal/sandbox-execd:v0.1.0
 ```
 
+Image tags:
+
+| Image | Tag | Built from |
+| --- | --- | --- |
+| `sandbox-service` | `vX.Y.Z`, the git tag | `Dockerfile` at that tag |
+| `sandbox-execd` | `vX.Y.Z`, the same git tag | `Dockerfile.execd` at that tag, so the execd commit is the `OPENSANDBOX_COMMIT` the CHANGELOG names for that version |
+
+A tag is never rebuilt or moved: a fix is a new version. Set the overlay's
+`images:` to the service tag and `execd.image` in `config.yaml` to the execd
+tag of the same version. Builds that are not releases (kind, branches) use
+another tag (`dev`, the commit), never a `v` one.
+
 `Dockerfile.execd` builds OpenSandbox's execd from the security fork
-(`Comet0322/OpenSandbox`, branch `security/main-<upstream sha>`), at the
+(`Comet0322/OpenSandbox`, branch `security/main-<upstream sha>[-rN]`), at the
 commit pinned in its `OPENSANDBOX_COMMIT`. The fork is upstream plus fixes
-for flawfinder and gosec G101 only (renamed Go identifiers, a hardened
-native launcher; env names, headers and wire strings unchanged); its
-`SECURITY-FORK.md` lists them and how to replay them on a newer upstream. Scan both images before use, and again
-after bumping the commit.
+for the company's scanners only (renamed Go identifiers, a hardened native
+launcher, no hard-coded credentials; env names, headers and wire strings
+unchanged); its `SECURITY-FORK.md` lists them and how to replay them on a
+newer upstream. Inside the company, point the build at the internal mirror
+of the fork, at the same commit:
+
+```bash
+docker build -f Dockerfile.execd \
+  --build-arg OPENSANDBOX_REPO=https://git.example.internal/mirrors/OpenSandbox.git \
+  -t registry.example.internal/sandbox-execd:v0.1.0 .
+```
+
+Scan both images before use, and again after bumping the commit
+([ADR 0002](adr/0002-execd-from-the-security-fork.md)).
 
 ## 2. Prepare each sandbox namespace
 
@@ -138,6 +164,15 @@ kubectl apply -k path/to/your/overlay
 kubectl -n sandbox-system rollout status deployment/sandbox-service deployment/sandbox-gateway
 ```
 
+The control Deployment (`sandbox-service`) uses the `Recreate` strategy:
+during a rolling update the old and the new control replicas run together,
+and with different runtime settings they delete and refill each other's
+warm pods without bound ([ADR 0004](adr/0004-recreate-control-until-the-warm-pool-is-fixed.md)).
+A rollout therefore leaves the API without control for 10 to 40 seconds:
+creates, pauses and resumes fail or wait meanwhile; the gateway (its own
+Deployment) keeps forwarding to running sandboxes. Keep `Recreate` in your
+overlay until the CHANGELOG says a version may roll.
+
 Check:
 
 ```bash
@@ -233,7 +268,28 @@ What an answer proves, and its limits:
 
 **sandbox-manager**: its client of this API (sandbox-manager repository).
 
-## Runtimes
+## API compatibility
+
+The API follows OpenSandbox's lifecycle spec (0.1.0) for what it
+implements; `api/opensandbox` holds the spec's response schemas, and every
+response is checked against them (`internal/api/schema_test.go`) and parsed
+by OpenSandbox's Python and Go SDKs (`test/sdk`; the versions are in the
+CHANGELOG). Where it differs:
+
+- **Responses are strict.** `extensions` and `metadata` are maps of strings,
+  as the spec says: `extensions.generation` is a decimal string (`"2"`), a
+  snapshot's `extensions.sizeBytes` too. Before v0.1.0 both were numbers,
+  which OpenSandbox's Python SDK 1.3.0 rejects.
+- **Requests are lenient.** The spec makes a create's `extensions` a map of
+  strings; the service accepts any JSON values there and reads only
+  `extensions.runtime`, a string. Send strings: a stricter version may
+  refuse anything else.
+- A snapshot carries `extensions` (`runtime`, `sizeBytes`, `expiresAt`),
+  though the spec's Snapshot has no such property. The SDKs ignore it.
+- What the service does not implement (templates, volumes, network policy,
+  credential vault, platform, lifecycle hooks) is refused with 400, never
+  ignored; `use_server_proxy` and signed endpoints too.
+
 
 | Setting | Meaning |
 | --- | --- |

@@ -1,0 +1,109 @@
+# Releasing a version
+
+A release is an annotated git tag `vX.Y.Z` on `main` and two images with the
+same tag. Do every step, in order, on the commit you will tag; a step that
+fails stops the release. Versions follow semver as `CHANGELOG.md` describes.
+
+## 1. Code checks
+
+As a non-root user, from the repository root:
+
+```bash
+test -z "$(gofmt -l .)"
+go vet ./... && go vet -tags e2e ./test/...
+go test -race ./...
+test/sdk/fake.sh
+```
+
+`go test ./internal/api` validates every response body against
+OpenSandbox's lifecycle spec (`api/opensandbox`); `test/sdk/fake.sh` has
+OpenSandbox's Python SDK (`opensandbox==1.3.0`) and Go SDK (1.3.0) parse
+the same responses. Both run in CI.
+
+## 2. Kind: end to end and OMA
+
+In the kind cluster `sandbox-dev`, with the verification skill
+(`.claude/skills/verify-sandbox-service`) or by hand:
+
+```bash
+kubectl get pods -A          # nothing of anyone else's in sbx-*, sandbox-system, sandbox-dev-llm
+deploy/dev/up.sh
+test/e2e/run.sh              # 13/13 PASS (about 5 minutes)
+test/sdk/run.sh              # PASS python SDK contract (kind), --- PASS: TestGoSDKContract
+OMA_REPO=/path/to/open-managed-agents test/oma/run.sh   # 2 passed, 2 skipped by its filter
+deploy/dev/down.sh
+```
+
+A change to the pod, execd, the egress or the deployment needs both runs.
+A change the e2e does not exercise (a rollout, a migration on existing
+data) needs its own kind run, recorded as evidence.
+
+## 3. Security scan
+
+The full SOP of the user-level `security-scan` skill, on what will be
+tagged:
+
+```bash
+~/.claude/skills/security-scan/scripts/scan.sh . --branch main
+```
+
+It runs credscan, Gitleaks (working tree; the company does not scan git
+history, so a history-only hit is reported, not blocking), Semgrep, gosec,
+govulncheck, OSV-Scanner, Trivy, ClamAV and YARA. Read `report.md` in the
+run directory it prints:
+
+- **credscan and hard-coded secrets are CRITICAL** for the company: any
+  variable, constant or field named like `token`, `secret`, `password`,
+  `key` and given a string constant, tests included. Zero findings. Fix by
+  renaming or computing the value at run time, never with a suppression
+  comment.
+- Gitleaks working tree: zero findings.
+- Semgrep, gosec: no rule fired that the previous release did not have, or
+  each new one fixed or triaged with the user.
+- govulncheck, OSV, Trivy: no known-fixable vulnerability; a fixed Go
+  standard library vulnerability means bumping the toolchain (`go.mod`,
+  `Dockerfile`, `Dockerfile.execd`).
+- Scan the two images built in step 6 with Trivy as well when execd's pin
+  or a base image changed.
+
+## 4. Records
+
+- `CHANGELOG.md`: the `[Unreleased]` section becomes `[vX.Y.Z] - date`,
+  with what changed, the pins (`OPENSANDBOX_COMMIT`, Go), whether there is
+  a migration, and whether control must be deployed with `Recreate`. Update
+  the compare links at the bottom.
+- `docs/adr/`: a decision made for this version has an ADR; an ADR this
+  version implements lists its commits and its status is up to date.
+- `docs/evidence/`: the kind runs this version relies on are committed,
+  each with the commit it ran on, what was run and what it printed.
+- `docs/DEPLOYMENT.md` matches the configuration and the rollout this
+  version needs.
+- The CHANGELOG's compatibility lines name the SDK versions `test/sdk`
+  ran (`test/sdk/python/requirements.txt`, `test/sdk/go/go.mod`).
+
+## 5. Tag
+
+```bash
+git switch main && git pull --ff-only
+git merge --ff-only <release branch>       # never a force push
+git push origin main
+git tag -a vX.Y.Z -m "$(summary from the CHANGELOG)"
+git push origin vX.Y.Z
+```
+
+Never move, delete or rewrite a tag that was pushed; a fix is the next
+patch version.
+
+## 6. Images
+
+From the tag:
+
+```bash
+git checkout vX.Y.Z
+docker build -t <registry>/sandbox-service:vX.Y.Z .
+docker build -f Dockerfile.execd -t <registry>/sandbox-execd:vX.Y.Z .
+```
+
+Inside the company add `--build-arg OPENSANDBOX_REPO=<internal mirror of
+the fork>` to the execd build (same commit). Push both, and set the
+deployment overlay to the same tag for both.

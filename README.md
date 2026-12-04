@@ -27,8 +27,10 @@ Pod Security `restricted`.
 - **Highly available**: control and gateway roles, two replicas each, all
   state in Postgres.
 
-Status: v1. Deploy with [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md); the design
-is [.scratch/v1/spec.md](.scratch/v1/spec.md).
+Versions and what each one changes: [CHANGELOG.md](CHANGELOG.md). Deploy
+with [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md); the design is
+[.scratch/v1/spec.md](.scratch/v1/spec.md), and the decisions since are in
+[docs/adr/](docs/adr/).
 
 ## Try it in kind
 
