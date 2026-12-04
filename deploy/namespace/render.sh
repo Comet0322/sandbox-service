@@ -4,8 +4,14 @@
 #     get, list and watch pods there, and read the anchor Deployment;
 #   - the anchor Deployment (no replicas) the pods name as their owner;
 #   - NetworkPolicies: sandbox pods accept traffic only from the service's
-#     pods, and reach only DNS and the object store, plus what
-#     EXTRA_EGRESS_FILE adds (a YAML list of NetworkPolicy egress rules);
+#     pods, and reach only DNS and the object store, plus their runtime's
+#     own egress: RUNTIME_EGRESS (space separated runtime=file pairs, each
+#     file a YAML list of NetworkPolicy egress rules) gives each named
+#     runtime's pods, and only those (selected by the sandbox-service/runtime
+#     label), a NetworkPolicy of its own. NetworkPolicies add up per pod, so a
+#     runtime gets the base egress plus its own and never another runtime's.
+#     EXTRA_EGRESS_FILE, the same kind of list, still applies to every
+#     sandbox pod in the namespace: never put the model (LLM) gateway in it;
 #   - the ServiceAccounts named in SANDBOX_SERVICE_ACCOUNTS (space separated),
 #     for runtimes whose pods carry their own identity in a mesh (a template's
 #     serviceAccountName). They hold no token and no permissions.
@@ -19,10 +25,19 @@ ns=${1:?sandbox namespace}
 svc=${2:?service namespace}
 port=${OBJECT_STORE_PORT:-9000}
 set -f # service account names, not patterns
-for sa in ${SANDBOX_SERVICE_ACCOUNTS:-}; do
-	case $sa in
-	*[!a-z0-9-]* | -* | *-) echo "render.sh: service account '$sa' is not a DNS-1123 label" >&2; exit 1 ;;
+label() { # name what: refuses anything but a DNS-1123 label
+	case $1 in
+	'' | *[!a-z0-9-]* | -* | *-) echo "render.sh: $2 '$1' is not a DNS-1123 label" >&2; exit 1 ;;
 	esac
+}
+for sa in ${SANDBOX_SERVICE_ACCOUNTS:-}; do label "$sa" "service account"; done
+for pair in ${RUNTIME_EGRESS:-}; do
+	case $pair in
+	*=?*) ;;
+	*) echo "render.sh: RUNTIME_EGRESS entry '$pair' is not runtime=file" >&2; exit 1 ;;
+	esac
+	label "${pair%%=*}" "runtime"
+	[ -r "${pair#*=}" ] || { echo "render.sh: cannot read ${pair#*=} for runtime ${pair%%=*}" >&2; exit 1; }
 done
 cat <<EOF
 apiVersion: rbac.authorization.k8s.io/v1
@@ -96,6 +111,22 @@ fi
 if [ -n "${EXTRA_EGRESS_FILE:-}" ]; then
 	sed 's/^/    /' "$EXTRA_EGRESS_FILE"
 fi
+for pair in ${RUNTIME_EGRESS:-}; do
+	rt=${pair%%=*}
+cat <<EOF
+---
+# The $rt runtime's own egress: its pods only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sandbox-service-egress-$rt, namespace: $ns}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/managed-by: sandbox-service, sandbox-service/runtime: $rt}
+  policyTypes: [Egress]
+  egress:
+EOF
+	sed 's/^/    /' "${pair#*=}"
+done
 for sa in ${SANDBOX_SERVICE_ACCOUNTS:-}; do
 cat <<EOF
 ---

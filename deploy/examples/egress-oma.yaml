@@ -1,0 +1,13 @@
+# The oma runtime's own egress, for RUNTIME_EGRESS of
+# deploy/namespace/render.sh (oma=...): the OMA control plane (the in-sandbox
+# runner calls its API and the inference proxy there) and the git gateway.
+# Never the model (LLM) gateway: OMA calls it on the sandbox's behalf and is
+# the only identity the gateway may accept. PLACEHOLDER namespaces, labels
+# and ports.
+- to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: oma}}
+      podSelector: {matchLabels: {app.kubernetes.io/name: oma-main-node}}
+  ports: [{port: 8787, protocol: TCP}]
+- to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: git-gateway}}
+  ports: [{port: 443, protocol: TCP}]

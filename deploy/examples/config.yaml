@@ -36,6 +36,11 @@ execd:
 namespaces:
   - {name: team-a-sandboxes, soft_cap: 40, owner: deployment/sandbox-pods} # PLACEHOLDER
   - {name: team-b-sandboxes, soft_cap: 20, owner: deployment/sandbox-pods} # PLACEHOLDER
+  # OMA's sandboxes get a namespace of their own: they must never reach the
+  # model gateway (OMA calls it for them, adding the task id header the
+  # gateway trusts), and a namespace holding runtimes with model_egress may
+  # not hold one without it.
+  - {name: team-b-oma-sandboxes, soft_cap: 40, owner: deployment/sandbox-pods} # PLACEHOLDER
 
 # One entry per caller; each key file holds that client's API key.
 clients:
@@ -50,6 +55,9 @@ runtimes:
   multica-clean:
     template: multica-pod.yaml
     namespaces: [team-a-sandboxes, team-b-sandboxes]
+    # Its pods call the model gateway themselves (RUNTIME_EGRESS in the
+    # namespace bundle, deploy/examples/egress-multica.yaml).
+    model_egress: true
     warm: 2
     max: 60
     start_timeout: 3m
@@ -68,6 +76,9 @@ runtimes:
   multica-pool:
     template: multica-pod.yaml
     namespaces: [team-a-sandboxes, team-b-sandboxes]
+    # Its pods call the model gateway themselves (RUNTIME_EGRESS in the
+    # namespace bundle, deploy/examples/egress-multica.yaml).
+    model_egress: true
     warm: 1
     max: 40
     start_timeout: 3m
@@ -86,7 +97,8 @@ runtimes:
   oma:
     template: oma-pod.yaml
     execd: workload
-    namespaces: [team-b-sandboxes]
+    # No model_egress: its namespace bundle gives it egress-oma.yaml only.
+    namespaces: [team-b-oma-sandboxes]
     warm: 2
     max: 40
     ports: ["45000-64999"]   # the adapter's stdio relays for harness-in-sandbox

@@ -41,14 +41,45 @@ done
 for ns in sbx-a sbx-b sbx-c; do
 	kubectl label namespace "$ns" --overwrite pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted >/dev/null
 done
-# Multica pods reach sandbox-manager's e2e manager on the host, at the kind
-# network's gateway.
+# A stand-in for the model (LLM) gateway, in a namespace of its own: only the
+# runtimes whose egress names it reach it (the multica runtime, below).
+kubectl create namespace sandbox-dev-llm --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl -n sandbox-dev-llm apply -f - >/dev/null <<'LLM'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: llm}
+spec:
+  selector: {matchLabels: {app: llm}}
+  template:
+    metadata: {labels: {app: llm}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: llm
+          image: busybox:1.37.0
+          command: ["sh", "-c", "mkdir -p /tmp/www && echo llm-ok > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: llm}
+spec:
+  selector: {app: llm}
+  ports: [{port: 8080}]
+LLM
+# Each runtime's own egress (render.sh RUNTIME_EGRESS), on the host at the
+# kind network's gateway: multica pods reach sandbox-manager's e2e manager
+# and the model gateway's stand-in; oma pods reach OMA (8792) and never the
+# model gateway, though both runtimes share sbx-b.
 gw=$(docker network inspect kind -f '{{range .IPAM.Config}}{{if .Gateway}}{{.Gateway}} {{end}}{{end}}' | tr ' ' '\n' | grep -m1 '\.')
-printf -- '- to: [{ipBlock: {cidr: %s/32}}]\n  ports: [{port: 8796, protocol: TCP}, {port: 8792, protocol: TCP}]\n' "$gw" >"$state/egress-host.yaml"
+printf -- '- to: [{ipBlock: {cidr: %s/32}}]\n  ports: [{port: 8796, protocol: TCP}]\n- to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: sandbox-dev-llm}}}]\n  ports: [{port: 8080, protocol: TCP}]\n' "$gw" >"$state/egress-multica.yaml"
+printf -- '- to: [{ipBlock: {cidr: %s/32}}]\n  ports: [{port: 8792, protocol: TCP}]\n' "$gw" >"$state/egress-oma.yaml"
 for ns in sbx-a sbx-b; do
 	# The oma runtime's pods (sbx-b) run under their own service account.
 	SANDBOX_SERVICE_ACCOUNTS=$([ "$ns" = sbx-b ] && echo oma-sandbox || true) \
-	OBJECT_STORE_NAMESPACE=$svc EXTRA_EGRESS_FILE="$state/egress-host.yaml" "$root/deploy/namespace/render.sh" "$ns" "$svc" | kubectl apply -f - >/dev/null
+	RUNTIME_EGRESS="multica=$state/egress-multica.yaml oma=$state/egress-oma.yaml" \
+	OBJECT_STORE_NAMESPACE=$svc "$root/deploy/namespace/render.sh" "$ns" "$svc" | kubectl apply -f - >/dev/null
 done
 sed "s|MANAGER_HOST|$gw|" "$here/multica-pod.yaml.in" >"$here/multica-pod.yaml"
 

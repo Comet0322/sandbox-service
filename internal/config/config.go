@@ -176,6 +176,14 @@ type Runtime struct {
 	PausedTTL    Duration    `json:"paused_ttl"`
 	Snapshot     *Snapshot   `json:"snapshot"`
 	IdlePolicy   *IdlePolicy `json:"idle_policy"`
+	// ModelEgress declares that this runtime's pods reach the model (LLM)
+	// gateway (their namespace bundle's RUNTIME_EGRESS gives it to them).
+	// The service cannot see NetworkPolicies, so it enforces the one thing
+	// it can: a runtime without model egress never shares a namespace with
+	// one that has it. A sandbox whose task id header would otherwise be
+	// trusted (OMA's) then cannot reach the gateway through a namespace-wide
+	// rule or a mistake in one.
+	ModelEgress bool `json:"model_egress"`
 
 	Name string      `json:"-"`
 	Pod  *corev1.Pod `json:"-"`
@@ -279,6 +287,31 @@ func (r *Runtime) Entrypoint() []string {
 }
 
 // Load reads and checks the configuration file and everything it names.
+// checkModelEgress refuses a namespace that holds runtimes with model egress
+// and runtimes without it.
+func (c *Config) checkModelEgress() error {
+	with, without := map[string][]string{}, map[string][]string{}
+	for name, r := range c.Runtimes {
+		for _, ns := range r.Namespaces {
+			if r.ModelEgress {
+				with[ns] = append(with[ns], name)
+			} else {
+				without[ns] = append(without[ns], name)
+			}
+		}
+	}
+	for _, n := range c.Namespaces {
+		if len(with[n.Name]) > 0 && len(without[n.Name]) > 0 {
+			sort.Strings(with[n.Name])
+			sort.Strings(without[n.Name])
+			return fmt.Errorf("namespace %s holds runtimes with model_egress (%s) and without it (%s): "+
+				"a runtime without model egress needs namespaces of its own, so nothing namespace-wide can open the model gateway to it",
+				n.Name, strings.Join(with[n.Name], ", "), strings.Join(without[n.Name], ", "))
+		}
+	}
+	return nil
+}
+
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -392,6 +425,9 @@ func (c *Config) load() error {
 			}
 			accounts[r.ServiceAccount] = name
 		}
+	}
+	if err := c.checkModelEgress(); err != nil {
+		return err
 	}
 	if len(c.Clients) == 0 {
 		return errors.New("at least one client is required")

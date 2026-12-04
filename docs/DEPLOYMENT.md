@@ -12,7 +12,7 @@ namespace-level permissions. Every file named here is in `deploy/`.
 | Postgres | A database the service may create tables in; it migrates itself at start |
 | An S3-compatible bucket | MinIO or any S3 API; keys that may read, write and delete objects in it (and create it, if it does not exist) |
 | A registry | For two images: the service and execd |
-| Optional: Istio | NetworkPolicy alone is enough; with Istio, see [Istio](#istio) |
+| Istio, or another way to check callers | For the sandboxes themselves NetworkPolicy is enough; with Istio, see [Istio](#istio). The model gateway must accept only OMA's identity: see [Required: OMA sandboxes never reach the model gateway](#required-oma-sandboxes-never-reach-the-model-gateway) |
 
 The service never needs cluster-scoped objects, CRDs or RuntimeClasses. In
 each sandbox namespace its ServiceAccount may only `create`, `delete`, `get`,
@@ -34,11 +34,21 @@ after bumping the commit.
 
 ## 2. Prepare each sandbox namespace
 
+The Multica namespaces (the example's `team-a-sandboxes`, `team-b-sandboxes`):
+
 ```bash
 OBJECT_STORE_CIDR=10.20.30.40/32 OBJECT_STORE_PORT=9000 \
-EXTRA_EGRESS_FILE=deploy/examples/egress-multica.yaml \
-SANDBOX_SERVICE_ACCOUNTS=oma-sandbox \
+RUNTIME_EGRESS="multica-clean=deploy/examples/egress-multica.yaml multica-pool=deploy/examples/egress-multica.yaml" \
   deploy/namespace/render.sh team-a-sandboxes sandbox-system | kubectl apply -f -
+```
+
+OMA's namespace (`team-b-oma-sandboxes`), with no model egress:
+
+```bash
+OBJECT_STORE_CIDR=10.20.30.40/32 OBJECT_STORE_PORT=9000 \
+RUNTIME_EGRESS="oma=deploy/examples/egress-oma.yaml" \
+SANDBOX_SERVICE_ACCOUNTS=oma-sandbox \
+  deploy/namespace/render.sh team-b-oma-sandboxes sandbox-system | kubectl apply -f -
 ```
 
 `SANDBOX_SERVICE_ACCOUNTS` creates the service accounts runtime templates
@@ -47,10 +57,35 @@ token and no permissions. They must exist before the service can create
 those pods.
 
 The bundle allows sandbox pods to receive traffic only from the service's
-pods, and to reach only DNS, the object store, and what `EXTRA_EGRESS_FILE`
-adds (for Multica pods: the sandbox manager, the git MCP, the model gateway).
-Use `OBJECT_STORE_NAMESPACE` instead of the CIDR when the object store runs
-in the cluster.
+pods, and to reach only DNS and the object store. Each `runtime=file` pair
+of `RUNTIME_EGRESS` adds a NetworkPolicy that gives that runtime's pods, and
+only those (selected by their `sandbox-service/runtime` label), the egress
+rules in the file: for Multica pods the sandbox manager, the git MCP and the
+model gateway; for OMA pods the OMA control plane and the git gateway.
+`EXTRA_EGRESS_FILE` still exists for egress every sandbox pod in the
+namespace may have; never put the model gateway in it. Use
+`OBJECT_STORE_NAMESPACE` instead of the CIDR when the object store runs in
+the cluster.
+
+### Required: OMA sandboxes never reach the model gateway
+
+OMA calls the model gateway on a sandbox's behalf and adds the task id
+header (`x-oma-*`) the gateway bills and audits by. The header can be
+trusted only if a sandbox cannot call the gateway itself, with any header
+it likes. Both of these are required, not optional:
+
+1. **OMA sandboxes cannot reach the model gateway.** Give the `oma` runtime
+   namespaces of its own, rendered with `egress-oma.yaml` and nothing that
+   opens the gateway. Mark every runtime whose pods call the gateway with
+   `model_egress: true` in `config.yaml`: the service refuses to start when a
+   namespace holds runtimes with `model_egress` and without it, so a
+   namespace-wide rule (or a mistake in one) cannot open the gateway to OMA
+   pods.
+2. **The model gateway accepts only OMA's identity** for requests that carry
+   the task id header: an Istio `AuthorizationPolicy` on the gateway that
+   allows OMA's service account (and refuses `oma-sandbox`), or an equivalent
+   such as mTLS client certificates only OMA holds. NetworkPolicy alone is
+   one mistake away from open.
 
 If you cannot create Roles in a namespace, give the rendered YAML to whoever
 can. A namespace the service cannot list pods in is reported unhealthy at

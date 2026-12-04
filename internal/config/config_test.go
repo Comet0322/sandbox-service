@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"slices"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -141,7 +142,21 @@ func TestExamples(t *testing.T) {
 				t.Fatalf("%s: runtime %s: %v", dir, name, err)
 			}
 		}
+		if err := c.checkModelEgress(); err != nil {
+			t.Fatalf("%s: %v", dir, err)
+		}
 		if dir == "../../deploy/examples" {
+			if oma := c.Runtimes["oma"]; oma == nil || oma.ModelEgress {
+				t.Fatalf("examples: the oma runtime must not have model egress: %+v", oma)
+			}
+			for _, ns := range c.Runtimes["oma"].Namespaces {
+				for name, r := range c.Runtimes {
+					if name != "oma" && slices.Contains(r.Namespaces, ns) {
+						t.Fatalf("examples: oma shares namespace %s with %s", ns, name)
+					}
+				}
+			}
+
 			if p := c.Runtimes["multica-pool"]; p == nil || p.WarmCount() != 1 || p.Credential == nil || p.Snapshot == nil {
 				t.Fatalf("multica-pool: %+v", p)
 			}
@@ -198,5 +213,33 @@ func TestResolverAndServiceAccounts(t *testing.T) {
 	c, err = Load(setup(t, goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n"))
 	if err != nil || c.Runtimes["r1"].ServiceAccount != "default" {
 		t.Fatalf("default account: %v", err)
+	}
+}
+
+// TestModelEgress: a namespace holds runtimes with model egress or runtimes
+// without it, never both.
+func TestModelEgress(t *testing.T) {
+	two := func(r1, r2 string) string {
+		return "    template: pod.yaml\n" + r1 + "  r2:\n    template: pod.yaml\n" + r2
+	}
+	cases := map[string]struct {
+		runtimes string
+		want     string
+	}{
+		"apart":            {two("    namespaces: [a]\n    model_egress: true\n", "    namespaces: [b]\n"), ""},
+		"both with":        {two("    namespaces: [a, b]\n    model_egress: true\n", "    namespaces: [b]\n    model_egress: true\n"), ""},
+		"none declared":    {two("    namespaces: [a, b]\n", "    namespaces: [b]\n"), ""},
+		"shared namespace": {two("    namespaces: [a, b]\n    model_egress: true\n", "    namespaces: [b]\n"), "namespace b holds runtimes with model_egress (r1) and without it (r2)"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Load(setup(t, goodTemplate, c.runtimes))
+			if c.want == "" && err != nil {
+				t.Fatal(err)
+			}
+			if c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+				t.Fatalf("err = %v, want it to mention %q", err, c.want)
+			}
+		})
 	}
 }

@@ -646,6 +646,27 @@ func TestResolve(t *testing.T) {
 		"mkdir -p /data/attachments /mnt/session/uploads/f && touch /data/attachments/a /mnt/session/uploads/f/b && echo ok"); strings.TrimSpace(out) != "ok" {
 		t.Fatalf("oma pod cannot place file resources: %q", out)
 	}
+	// Egress is per runtime: an oma pod cannot reach the model gateway's
+	// stand-in, a multica pod in the same namespace can (up.sh's
+	// RUNTIME_EGRESS).
+	const llm = "http://llm.sandbox-dev-llm.svc:8080/"
+	if out := kubectl(t, "-n", ons, "exec", opod, "-c", "workspace", "--", "node", "-e",
+		`fetch("`+llm+`",{signal:AbortSignal.timeout(5000)}).then(r=>r.text()).then(b=>console.log("reached "+b.trim()),e=>console.log("blocked "+(e.cause?.code??e.name)))`); !strings.HasPrefix(out, "blocked") {
+		t.Fatalf("oma pod reached the model gateway stand-in: %q", out)
+	}
+	// A multica pod in the same namespace when there is one; else in another
+	// sandbox namespace, whose bundle up.sh renders the same way.
+	mns, mpod := ons, strings.Fields(kubectl(t, "-n", ons, "get", "pods", "-l", "sandbox-service/runtime=multica", "-o", "jsonpath={.items[*].metadata.name}"))
+	if len(mpod) == 0 {
+		mns = map[string]string{"sbx-a": "sbx-b", "sbx-b": "sbx-a"}[ons]
+		mpod = strings.Fields(kubectl(t, "-n", mns, "get", "pods", "-l", "sandbox-service/runtime=multica", "-o", "jsonpath={.items[*].metadata.name}"))
+	}
+	if len(mpod) == 0 {
+		t.Fatal("no multica pod to check the allowed side with")
+	}
+	if out := kubectl(t, "-n", mns, "exec", mpod[0], "-c", "daemon", "--", "curl", "-sS", "--max-time", "5", llm); out != "llm-ok" {
+		t.Fatalf("multica pod %s/%s could not reach the model gateway stand-in: %q", mns, mpod[0], out)
+	}
 	ogot, code := r.resolve(ons, podIP(t, ons, opod))
 	if code != http.StatusOK || ogot.SandboxID != osb.ID || ogot.Client != "oma" || ogot.ServiceAccount != "oma-sandbox" {
 		t.Fatalf("resolve oma: %d %+v", code, ogot)
