@@ -973,3 +973,10 @@ func (s *Store) WarmCreated(ctx context.Context, runtime string) error {
 	_, err := s.db.Exec(ctx, `INSERT INTO warm_creations (runtime) VALUES ($1)`, runtime)
 	return err
 }
+
+// NewestRuntimeSetVersion is the highest stored version (0 for none).
+func (s *Store) NewestRuntimeSetVersion(ctx context.Context) (int64, error) {
+	var v int64
+	err := s.db.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM runtime_sets`).Scan(&v)
+	return v, err
+}

@@ -276,6 +276,21 @@ func (e *Engine) topUpWarm(ctx context.Context) error {
 	if set == nil || e.rts.Behind() != "" {
 		return nil
 	}
+	// Act only on the newest stored set, checked again under each lock: a
+	// replica that has not polled a new set yet (up to runtimes.PollEvery)
+	// would otherwise act on the previous one for a round (refill with old
+	// settings, or delete the pods of a runtime the new set added). It
+	// reads the new set and acts next round instead.
+	current := func() (bool, error) {
+		newest, err := e.st.NewestRuntimeSetVersion(ctx)
+		if err != nil || newest == set.Version {
+			return err == nil, err
+		}
+		return false, e.rts.Refresh(ctx)
+	}
+	if ok, err := current(); !ok {
+		return err
+	}
 	all, err := e.st.Pods(ctx)
 	if err != nil {
 		return err
@@ -290,6 +305,9 @@ func (e *Engine) topUpWarm(ctx context.Context) error {
 		// A runtime the set no longer has: its warm pods go; sandboxes keep
 		// theirs until they end.
 		if _, err := e.st.WithRuntimeLock(ctx, name, func() error {
+			if ok, err := current(); !ok {
+				return err
+			}
 			for _, p := range all {
 				if p.Runtime == name && p.SandboxID == "" && p.Phase != store.PodDeleting {
 					_ = e.deleteSpare(ctx, p, "runtime removed")
@@ -303,6 +321,9 @@ func (e *Engine) topUpWarm(ctx context.Context) error {
 	for _, name := range set.Names() {
 		rt := set.Runtimes[name]
 		_, err := e.st.WithRuntimeLock(ctx, name, func() error {
+			if ok, err := current(); !ok {
+				return err
+			}
 			all, err := e.st.Pods(ctx)
 			if err != nil {
 				return err

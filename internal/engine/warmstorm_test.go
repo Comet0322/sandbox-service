@@ -47,6 +47,7 @@ import (
 type fakeCluster struct {
 	cs      *fake.Clientset
 	creates atomic.Int64
+	deletes atomic.Int64
 	mu      sync.Mutex
 	exist   int // pods in the API, terminating included
 	term    int // terminating
@@ -91,6 +92,7 @@ func newFakeCluster(ready, grace time.Duration) *fakeCluster {
 		if pd.DeletionTimestamp != nil {
 			return true, nil, nil
 		}
+		fc.deletes.Add(1)
 		now := metav1.Now()
 		pd.DeletionTimestamp = &now
 		if err := tr.Update(gvr, pd, pd.Namespace); err != nil {
@@ -151,6 +153,7 @@ type stormRuntime struct {
 	warm, max      int
 	maxUnavailable string
 	perMinute      int
+	addR2          bool // a second runtime, r2 (warm 1)
 }
 
 func stormConfig(t *testing.T, dbURL string, execdPort int, r stormRuntime) *config.Config {
@@ -174,6 +177,9 @@ func stormConfig(t *testing.T, dbURL string, execdPort int, r stormRuntime) *con
 	}
 	if r.perMinute != 0 {
 		extra += "\n    max_creates_per_minute: " + strconv.Itoa(r.perMinute)
+	}
+	if r.addR2 {
+		extra += "\n  r2: {template: pod.yaml, namespaces: [sb], warm: 1, max: 2}"
 	}
 	w("config.yaml", fmt.Sprintf(`instance: storm
 gateway_host: gw.example:8081
@@ -347,6 +353,8 @@ func TestWarmStormRollout(t *testing.T) {
 				{version: 2, image: "example/work:2", warm: 4, max: 6, maxUnavailable: "25%", perMinute: 20}}, false, 4, true},
 		{"recreate: template changed", []stormRuntime{tmpl1, tmpl1},
 			[]stormRuntime{{version: 2, image: "example/work:2", warm: 4, max: 6, maxUnavailable: "25%", perMinute: 20}}, true, 4, true},
+		{"rolling: a runtime added, old x2 + new x1", []stormRuntime{v1, v1},
+			[]stormRuntime{{version: 2, image: "example/work:1", warm: 3, max: 10, addR2: true}}, false, 1, false},
 		{"rolling: rollback is the old template at a new version",
 			[]stormRuntime{{version: 7, image: "example/work:2", warm: 4, max: 6, maxUnavailable: "25%", perMinute: 20}},
 			[]stormRuntime{{version: 8, image: "example/work:1", warm: 4, max: 6, maxUnavailable: "25%", perMinute: 20}}, false, 4, true},
@@ -369,7 +377,7 @@ func TestWarmStormRollout(t *testing.T) {
 					r.stop()
 				}
 			}
-			before := fc.creates.Load()
+			before, deletesBefore := fc.creates.Load(), fc.deletes.Load()
 			want, limit := tc.before[0], tc.before[0].max
 			for _, r := range tc.after {
 				startReplica(t, fc, stormConfig(t, db, port, r))
@@ -394,6 +402,10 @@ func TestWarmStormRollout(t *testing.T) {
 			t.Logf("after the new version: creates=%d; exist=%d peak=%d peak-terminating=%d", created, exist, peak, peakTerm)
 			if created != tc.creates {
 				t.Errorf("%d pods created for the new version, want %d", created, tc.creates)
+			}
+			// Only a pod change deletes pods, one per pod replaced.
+			if deleted := int(fc.deletes.Load() - deletesBefore); !tc.newHash && deleted != 0 || tc.newHash && deleted != tc.creates {
+				t.Errorf("%d pods deleted after the new version", deleted)
 			}
 			if peak > limit {
 				t.Errorf("%d pods existed at once, max is %d", peak, limit)
