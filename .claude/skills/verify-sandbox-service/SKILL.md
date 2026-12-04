@@ -44,7 +44,9 @@ It builds `sandbox-service:dev` and `sandbox-execd:dev` from this checkout,
 loads them into kind, creates the namespaces, renders the namespace bundles
 (`RUNTIME_EGRESS`, `INSTANCE=dev`), the LLM stand-in, secrets in
 `deploy/dev/.state` (kept across runs, gitignored), Postgres and MinIO, and
-restarts both Deployments. Ready is its last line, `ready: API on
+restarts both Deployments (control with a rolling update;
+`CONTROL_RECREATE=1` for `Recreate`, the way to upgrade an environment
+running v0.1.0). Ready is its last line, `ready: API on
 svc/sandbox-service:8080 ...`, and then `doctor.sh` passing: warm pools
 fill within about a minute after that.
 
@@ -100,7 +102,7 @@ Which checks a change needs:
 | engine, store, gateway | e2e |
 | pod rendering, execd, templates, `Dockerfile.execd` | e2e and OMA |
 | egress, `render.sh`, namespaces | e2e (`TestResolve` checks egress) and the policies (features/resolve-and-egress.md) |
-| warm pools, runtime settings, rollout, `deploy/service` | features/warm-pool-and-rollout.md (a `CONTROL_ROLLING=1` rollout with changed warm and template, watched), then e2e |
+| warm pools, runtime settings, rollout, `deploy/service` | features/warm-pool-and-rollout.md (a rolling update with changed warm and template, watched; the upgrade from v0.1.0 when migrations or the strategy change), then e2e |
 | a release | everything, the SDK contract included (docs/RELEASE.md) |
 
 ## Evidence

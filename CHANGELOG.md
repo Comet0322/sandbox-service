@@ -14,8 +14,8 @@ which client SDKs it was checked with:
 - **Migration**: whether the service's database migrations change. The
   service applies them itself at start; a version with a migration cannot
   be rolled back by redeploying the older image alone.
-- **Rollout**: whether the control Deployment must use `Recreate`
-  (ADR 0004) for this version.
+- **Rollout**: how to roll this version out, from each earlier one:
+  a rolling update, or `Recreate` (ADR 0004).
 - **Compatibility**: the OpenSandbox spec its responses are checked against
   and the SDK versions `test/sdk` ran against it.
 
@@ -23,6 +23,65 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 `sandbox-execd:vX.Y.Z` (docs/DEPLOYMENT.md).
 
 ## [Unreleased]
+
+## [v0.3.0] - 2026-12-04
+
+Control rolls out with a rolling update by default. Upgrading from v0.1.0
+still needs `Recreate` for that one rollout; a rolling update from v0.1.0
+by mistake is caught by the upgrade guard.
+
+### Changed
+
+- `deploy/service/control.yaml`: `RollingUpdate`, `maxSurge: 1`,
+  `maxUnavailable: 0` (was `Recreate`): one new replica at a time, never
+  fewer ready than replicas (ADR 0005, "Rolling by default").
+- Every database connection sets `application_name` `sandbox-service`,
+  whatever the database URL says.
+- `deploy/dev/up.sh` rolls control by default; `CONTROL_RECREATE=1`
+  deploys it with `Recreate` (`deploy/dev-recreate`). `CONTROL_ROLLING` is
+  gone.
+
+### Added
+
+- The upgrade guard: on a database that came from v0.1.0 (migration 0004
+  marks one in which no runtime set was ever stored), warm pools are left
+  alone while any other client is connected as the service's database
+  user with another `application_name`, that is while a v0.1.0 replica may
+  run; logged (`warm pools held`, every 30 s, with the clients), in the
+  inventory (`upgradeGuard`) and in `sandbox_upgrade_guard_held`. Cleared
+  for good when they are gone (`warm pools resumed`).
+
+### Pins
+
+- `OPENSANDBOX_COMMIT`: `2a87a12db283083b8a07a405c6f8ce3315f504de`
+  (unchanged).
+- Go: `go 1.26.10`, toolchain `go1.27.4` (unchanged).
+
+### Deploying
+
+- Migration: **0004** (`upgrade_guard`), applied at start. v0.1.0 and
+  v0.2.0 still open the database (they ignore the table).
+- Config: no change from v0.2.0 (`runtimes_version` is required since
+  v0.2.0).
+
+### Rollout
+
+- **From v0.2.0**: upgrade directly with the default rolling update.
+- **From v0.1.0**: with `Recreate` for that rollout, either by deploying
+  v0.2.0 first (its manifests use `Recreate`) and then v0.3.0, or by
+  deploying v0.3.0 with a `Recreate` override in the overlay
+  (docs/DEPLOYMENT.md "Upgrading from v0.1.0") and removing the override
+  afterwards. Add `runtimes_version: 1` to `config.yaml` first. Every warm
+  pod is replaced once, `max_unavailable` at a time.
+- A rolling update from v0.1.0 by mistake does not storm: the guard holds
+  the warm pools until the v0.1.0 replicas (control and gateway) are gone,
+  then the pools move once.
+- Rolling back to v0.2.0: directly. To v0.1.0: with `Recreate`.
+
+### Compatibility
+
+- API unchanged: OpenSandbox lifecycle spec 0.1.0, Python SDK
+  `opensandbox==1.3.0`, Go SDK v1.3.0 (`test/sdk`), OMA `b51ca89`.
 
 ## [v0.2.0] - 2026-12-04
 
@@ -184,6 +243,7 @@ its decisions recorded and execd on the latest security fork.
   call (`test/sdk`).
 - OMA's OpenSandbox adapter at OMA `b51ca89` (`test/oma`).
 
-[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.3.0...HEAD
+[v0.3.0]: https://github.com/Comet0322/sandbox-service/compare/v0.2.0...v0.3.0
 [v0.2.0]: https://github.com/Comet0322/sandbox-service/compare/v0.1.0...v0.2.0
 [v0.1.0]: https://github.com/Comet0322/sandbox-service/releases/tag/v0.1.0

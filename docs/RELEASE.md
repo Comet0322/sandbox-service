@@ -92,7 +92,8 @@ Read `report.md` in the run directory scan.sh prints:
 
 - `CHANGELOG.md`: the `[Unreleased]` section becomes `[vX.Y.Z] - date`,
   with what changed, the pins (`OPENSANDBOX_COMMIT`, Go), whether there is
-  a migration, and whether control must be deployed with `Recreate`. Update
+  a migration, and how to roll it out from each earlier version (`Recreate`
+  from v0.1.0). Update
   the compare links at the bottom.
 - `docs/adr/`: a decision made for this version has an ADR; an ADR this
   version implements lists its commits and its status is up to date.

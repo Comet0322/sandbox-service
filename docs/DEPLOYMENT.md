@@ -165,29 +165,63 @@ kubectl apply -k path/to/your/overlay
 kubectl -n sandbox-system rollout status deployment/sandbox-service deployment/sandbox-gateway
 ```
 
-The control Deployment (`sandbox-service`) ships with the `Recreate`
-strategy. Deploy **v0.2.0 over v0.1.0 (or earlier) with `Recreate`**: the
-old version reads runtimes from its own file and would fight the new one
-over the warm pools ([ADR 0004](adr/0004-recreate-control-until-the-warm-pool-is-fixed.md)).
-A `Recreate` rollout leaves the API without control for 10 to 40 seconds;
-the gateway keeps forwarding.
+The control Deployment (`sandbox-service`) rolls out one new replica at a
+time and never has fewer ready replicas than it should (`RollingUpdate`,
+`maxSurge: 1`, `maxUnavailable: 0`): the API stays up, and every replica,
+old or new, runs the runtime set stored in Postgres, so warm pools move
+once ([ADR 0005](adr/0005-warm-pool-runtime-settings-in-postgres.md)).
+This holds from v0.2.0 on.
 
-Once every control replica runs v0.2.0 or later, control may use a rolling
-update for later versions and config changes, since every replica follows
-the runtime set stored in Postgres
-([ADR 0005](adr/0005-warm-pool-runtime-settings-in-postgres.md)). In your
-overlay:
+### Upgrading from v0.2.0
 
-```yaml
-patches:
-  - target: {kind: Deployment, name: sandbox-service}
-    patch: |-
-      - op: replace
-        path: /spec/strategy
-        value: {type: RollingUpdate, rollingUpdate: {maxSurge: 1, maxUnavailable: 0}}
-```
+Upgrade directly; the default rolling update is right.
 
-Go back to `Recreate` before rolling back to v0.1.0.
+### Upgrading from v0.1.0
+
+v0.1.0 reads runtimes from its own `config.yaml` and must never run beside
+a later version: the two delete and refill each other's warm pods without
+bound ([ADR 0004](adr/0004-recreate-control-until-the-warm-pool-is-fixed.md)).
+Stop it before the new version starts, with `Recreate`, either way:
+
+- **Through v0.2.0**: deploy v0.2.0 (its manifests use `Recreate`), then
+  v0.3.0 with the default rolling update.
+- **Straight to v0.3.0**, with `Recreate` in your overlay for that one
+  rollout, then remove the override:
+
+  ```yaml
+  patches:
+    - target: {kind: Deployment, name: sandbox-service}
+      patch: |-
+        - op: replace
+          path: /spec/strategy
+          value: {type: Recreate}
+  ```
+
+Either way add `runtimes_version: 1` to `config.yaml` first. A `Recreate`
+rollout leaves the API without control for 10 to 40 seconds; the gateway
+keeps forwarding. Every warm pod is replaced once afterwards (the pod hash
+changed in v0.2.0), `max_unavailable` at a time.
+
+**The upgrade guard.** If v0.1.0 is rolled to v0.3.0 by mistake (a rolling
+update), v0.3.0 does not fight it. Migration 0004 marks a database in which
+no runtime set was ever stored (v0.1.0's); while it is marked and any other
+client is connected to it as the service's database user with an
+`application_name` other than `sandbox-service` (v0.1.0 sets none; v0.3.0
+always sets that one), v0.3.0 leaves the warm pools to the old replicas,
+logs `warm pools held` every 30 seconds with the clients it waits for, and
+reports it in the inventory (`upgradeGuard`) and
+`sandbox_upgrade_guard_held`. When those clients are gone (the rollout
+finished) it clears the mark for good and the pools move once. Creates
+still work meanwhile (cold, on v0.3.0's settings). Any other tool connected
+as the service's user to its database (a `psql`, a backup job) holds the
+pools too until it disconnects: give such tools an `application_name` and
+a user of their own. The guard is a net, not the path: use `Recreate`.
+
+### Rolling back
+
+To v0.2.0: roll back directly. To v0.1.0: use `Recreate` (v0.1.0 opens the
+newer database and ignores its new tables); going forward again from v0.1.0
+is an upgrade from v0.1.0 again.
 
 Check:
 

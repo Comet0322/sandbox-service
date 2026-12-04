@@ -133,3 +133,59 @@ one, as upstream's CRD does.
   may start cold. Running sandboxes keep their pods, as before.
 - Tests need Postgres: the warm-storm test runs in CI against a service
   container.
+
+## Rolling by default (v0.3.0)
+
+With every replica on the stored runtime set, the control Deployment rolls
+by default from v0.3.0: `RollingUpdate`, `maxSurge: 1`,
+`maxUnavailable: 0`.
+
+- `maxUnavailable: 0` keeps both replicas serving through a rollout: the
+  API, the op leases and the pod watch never drop below two. The cost is a
+  third pod for the length of one replica's start, which the control pod's
+  requests (100m CPU, 128Mi) make cheap.
+- `maxSurge: 1`, not more: one new replica at a time, so a version that
+  fails to start (a bad config, "same version, other content") stops the
+  rollout after one pod, with both old replicas still serving.
+- Old and new replicas side by side is what F makes safe; nothing else in
+  control is per-version (the API, leases and migrations already were).
+
+**Upgrading from v0.1.0** keeps `Recreate` (ADR 0004): v0.1.0 reads its own
+file. Either go through v0.2.0 (its manifests use `Recreate`) or put a
+`Recreate` override in the overlay for the one rollout and remove it after.
+
+**The upgrade guard** catches the mistake of rolling v0.1.0 straight to
+v0.3.0. Considered:
+
+- *Detect v0.1.0 by a missing migration 0003 at start.* The first new
+  replica runs the migration itself, so this is seen once, by one replica,
+  and says nothing about when v0.1.0 is gone.
+- *Look at the control Deployment's pods.* The service has no permission
+  in its own namespace, by design.
+- *Pods of an unknown hash.* Only seen after v0.1.0 has already started
+  replacing pods; a symptom, not a guard.
+- *Sessions in Postgres.* Chosen. Migration 0004 marks a database in which
+  no runtime set was ever stored: v0.1.0's (a v0.2.0 database always has
+  one). v0.3.0 connects with `application_name` `sandbox-service`, always;
+  v0.1.0 (and v0.2.0) set none. While the mark is there and any other
+  client is connected as the service's user to its database, v0.3.0 takes
+  no warm pool action and says why (log every 30 s with the clients,
+  `upgradeGuard` in the inventory, `sandbox_upgrade_guard_held`). Once
+  none is, a replica clears the mark for every replica and for good.
+  Cheap: one query per warm round while marked, an indexed single-row
+  read after.
+
+Its limits: any other client connected as the service's user to its
+database (a `psql` session, a backup job without an `application_name`)
+holds the pools too, until it disconnects; that errs on the safe side and
+the log names it. A v0.1.0 replica that stays up after the guard cleared
+(it cannot: the guard clears only with no such client connected) would not
+be caught again. It does not replace `Recreate`; it keeps the mistake from
+storming.
+
+Implementation (v0.3.0): ccf044b (the guard, migration 0004,
+`application_name`), 8c4c022 (the rolling default, `CONTROL_RECREATE`).
+Evidence: `docs/evidence/kind-rolling-default.md`: v0.2.0 -> v0.3.0 rolled
+touches no pod; v0.1.0 -> v0.3.0 with `Recreate` replaces each warm pod
+once; v0.1.0 rolled to v0.3.0 by mistake holds the pools for the 25 s the
+v0.1.0 replicas ran, then replaces each warm pod once.

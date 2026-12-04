@@ -1,7 +1,8 @@
 # Recreate the control Deployment until the warm pool is fixed
 
-Status: Accepted (2026-12-04), temporary: superseded once ADR 0005 is
-deployed (see CHANGELOG for the version that may roll again)
+Status: Superseded by ADR 0005 for v0.2.0 and later. From v0.3.0 control
+rolls by default; `Recreate` remains the way to upgrade from v0.1.0
+(below).
 
 Every control replica keeps every runtime's warm pool, from its own
 `config.yaml`. A Deployment's rolling update runs old and new replicas
@@ -62,3 +63,17 @@ rolling update: it holds no warm pool.
 - The version that ships ADR 0005 must still be deployed with Recreate
   once, because the old version it replaces does not have the fix; after
   that, control may roll again. The CHANGELOG says so for that version.
+
+## Update (v0.3.0)
+
+v0.3.0 makes a rolling update the default (ADR 0005, "Rolling by default").
+What this ADR guards against is still true of v0.1.0 itself, which is why
+the upgrade from it keeps `Recreate`:
+
+- From v0.1.0: deploy v0.2.0 (whose manifests use `Recreate`) and then
+  v0.3.0, or deploy v0.3.0 with a `Recreate` override in the overlay for
+  that rollout and remove the override afterwards.
+- From v0.2.0: roll directly.
+- A rolling update from v0.1.0 by mistake is caught by v0.3.0's upgrade
+  guard, which leaves the warm pools to the v0.1.0 replicas until they are
+  gone (ADR 0005).
