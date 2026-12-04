@@ -25,11 +25,11 @@ Build from a release tag (see [CHANGELOG.md](../CHANGELOG.md)); both images
 carry the release's version as their tag:
 
 ```bash
-git checkout v0.1.0
-docker build -t registry.example.internal/sandbox-service:v0.1.0 .
-docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.1.0 .
-docker push registry.example.internal/sandbox-service:v0.1.0
-docker push registry.example.internal/sandbox-execd:v0.1.0
+git checkout v0.2.0
+docker build -t registry.example.internal/sandbox-service:v0.2.0 .
+docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.2.0 .
+docker push registry.example.internal/sandbox-service:v0.2.0
+docker push registry.example.internal/sandbox-execd:v0.2.0
 ```
 
 Image tags:
@@ -56,7 +56,7 @@ of the fork, at the same commit:
 ```bash
 docker build -f Dockerfile.execd \
   --build-arg OPENSANDBOX_REPO=https://git.example.internal/mirrors/OpenSandbox.git \
-  -t registry.example.internal/sandbox-execd:v0.1.0 .
+  -t registry.example.internal/sandbox-execd:v0.2.0 .
 ```
 
 Scan both images before use, and again after bumping the commit
