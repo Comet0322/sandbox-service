@@ -16,7 +16,7 @@ var (
 	// poolFields shape the pool, the sandboxes' lives or the gateway, not
 	// the pod: a change keeps the warm pods.
 	poolFields = map[string]bool{
-		"Runtime.Namespaces": true, "Runtime.Warm": true, "Runtime.Max": true, "Runtime.MaxUnavailable": true,
+		"Runtime.Namespaces": true, "Runtime.Warm": true, "Runtime.Max": true, "Runtime.MaxUnavailable": true, "Runtime.MaxCreatesPerMinute": true,
 		"Runtime.StartTimeout": true, "Runtime.WarmMaxAge": true, "Runtime.Ports": true, "Runtime.Expiry": true,
 		"Runtime.PausedTTL": true, "Runtime.IdlePolicy": true, "Runtime.ModelEgress": true,
 		"Snapshot.Include": true, "Snapshot.Exclude": true, "Snapshot.Retain": true,
@@ -26,6 +26,8 @@ var (
 		"Runtime.Name": true, "Runtime.Pod": true, "Runtime.ServiceAccount": true, "Runtime.Workload": true,
 		"Runtime.UID": true, "Runtime.GID": true, "Runtime.Hash": true, "Runtime.PortSet": true,
 		"Runtime.SnapshotMount": true, "Runtime.MaxBytes": true,
+		// The template as written and the set's execd: both are hashed (podHash's arguments).
+		"Runtime.TemplateYAML": true, "Runtime.ExecdSpec": true,
 	}
 )
 

@@ -20,6 +20,7 @@ import (
 	"github.com/Comet0322/sandbox-service/internal/kube"
 	"github.com/Comet0322/sandbox-service/internal/metrics"
 	"github.com/Comet0322/sandbox-service/internal/objstore"
+	"github.com/Comet0322/sandbox-service/internal/runtimes"
 	"github.com/Comet0322/sandbox-service/internal/secret"
 	"github.com/Comet0322/sandbox-service/internal/store"
 )
@@ -35,6 +36,7 @@ const (
 
 type Engine struct {
 	cfg   *config.Config
+	rts   *runtimes.Source
 	st    *store.Store
 	kc    *kube.Client
 	keys  *secret.Keys
@@ -52,10 +54,12 @@ type Engine struct {
 	sem      chan struct{}
 }
 
-func New(cfg *config.Config, st *store.Store, kc *kube.Client, keys *secret.Keys, obj *objstore.Store, m *metrics.Metrics, log *slog.Logger) *Engine {
+// New makes the engine. Runtime settings come from rts, never from cfg's
+// runtimes (ADR 0005).
+func New(cfg *config.Config, rts *runtimes.Source, st *store.Store, kc *kube.Client, keys *secret.Keys, obj *objstore.Store, m *metrics.Metrics, log *slog.Logger) *Engine {
 	host, _ := os.Hostname()
 	return &Engine{
-		cfg: cfg, st: st, kc: kc, keys: keys, ex: execd.New(), obj: obj, m: m, log: log,
+		cfg: cfg, rts: rts, st: st, kc: kc, keys: keys, ex: execd.New(), obj: obj, m: m, log: log,
 		owner:    host + "-" + secret.RandomID(4),
 		health:   newHealth(cfg),
 		nudges:   []chan struct{}{make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)},
@@ -184,17 +188,17 @@ func (e *Engine) keepLease(ctx context.Context, id, lease string) (context.Conte
 	return ctx, cancel
 }
 
-func (e *Engine) runtime(name string) *config.Runtime { return e.cfg.Runtimes[name] }
+func (e *Engine) runtime(name string) *config.Runtime { return e.rts.Get(name) }
 
 // serviceBase is the sidecar execd the service itself uses.
 func (e *Engine) serviceBase(rt *config.Runtime, ip string) string {
-	return "http://" + ip + ":" + strconv.Itoa(rt.ServicePort(e.cfg.Execd.Port))
+	return "http://" + ip + ":" + strconv.Itoa(rt.ServicePort(rt.ExecdSpec.Port))
 }
 
 // clientBase is the execd clients reach (in the workload container in
 // workload mode).
-func (e *Engine) clientBase(ip string) string {
-	return "http://" + ip + ":" + strconv.Itoa(e.cfg.Execd.Port)
+func (e *Engine) clientBase(rt *config.Runtime, ip string) string {
+	return "http://" + ip + ":" + strconv.Itoa(rt.ExecdSpec.Port)
 }
 
 func (e *Engine) audit(event string, attrs ...any) {

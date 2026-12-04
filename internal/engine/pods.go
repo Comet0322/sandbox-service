@@ -268,15 +268,40 @@ func (e *Engine) deleteSpare(ctx context.Context, p *store.Pod, why string) erro
 }
 
 // topUpWarm keeps each runtime's warm pool full and fresh, one replica at a
-// time per runtime (an advisory lock).
+// time per runtime (an advisory lock). A replica that does not run the
+// newest stored runtime set leaves the pools alone: it would make pods of
+// settings that no longer hold.
 func (e *Engine) topUpWarm(ctx context.Context) error {
-	names := make([]string, 0, len(e.cfg.Runtimes))
-	for n := range e.cfg.Runtimes {
-		names = append(names, n)
+	set := e.rts.Current()
+	if set == nil || e.rts.Behind() != "" {
+		return nil
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		rt := e.cfg.Runtimes[name]
+	all, err := e.st.Pods(ctx)
+	if err != nil {
+		return err
+	}
+	gone := map[string]bool{}
+	for _, p := range all {
+		if set.Runtimes[p.Runtime] == nil {
+			gone[p.Runtime] = true
+		}
+	}
+	for name := range gone {
+		// A runtime the set no longer has: its warm pods go; sandboxes keep
+		// theirs until they end.
+		if _, err := e.st.WithRuntimeLock(ctx, name, func() error {
+			for _, p := range all {
+				if p.Runtime == name && p.SandboxID == "" && p.Phase != store.PodDeleting {
+					_ = e.deleteSpare(ctx, p, "runtime removed")
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	for _, name := range set.Names() {
+		rt := set.Runtimes[name]
 		_, err := e.st.WithRuntimeLock(ctx, name, func() error {
 			all, err := e.st.Pods(ctx)
 			if err != nil {
@@ -286,12 +311,28 @@ func (e *Engine) topUpWarm(ctx context.Context) error {
 			for _, p := range plan.replace {
 				_ = e.deleteSpare(ctx, p, "warm pod replaced")
 			}
+			if plan.create == 0 {
+				return nil
+			}
+			made, err := e.st.WarmCreationsLastMinute(ctx, name)
+			if err != nil {
+				return err
+			}
+			if room := rt.CreatesPerMinute() - made; plan.create > room {
+				e.m.WarmThrottled(name)
+				e.log.Warn("warm pods held back: max_creates_per_minute reached", "runtime", name,
+					"wanted", plan.create, "created_last_minute", made, "max_creates_per_minute", rt.CreatesPerMinute())
+				plan.create = max(room, 0)
+			}
 			for range plan.create {
 				if _, err := e.newPod(ctx, rt, "", 0, "", ""); err != nil {
 					if !errors.Is(err, errNoRoom) {
 						return err
 					}
 					break
+				}
+				if err := e.st.WarmCreated(ctx, name); err != nil {
+					return err
 				}
 			}
 			return nil
@@ -426,7 +467,7 @@ func (e *Engine) reconcilePod(ctx context.Context, p *store.Pod) {
 			}
 			if kube.Ready(kp) {
 				if rt != nil && e.ex.Ping(ctx, e.serviceBase(rt, kp.Status.PodIP)) == nil &&
-					(!rt.InWorkload() || e.ex.Ping(ctx, e.clientBase(kp.Status.PodIP)) == nil) {
+					(!rt.InWorkload() || e.ex.Ping(ctx, e.clientBase(rt, kp.Status.PodIP)) == nil) {
 					_ = e.st.PodReady(ctx, p.Name, kp.Status.PodIP)
 					e.health.started(p.Namespace)
 					e.health.started(p.Namespace + "/" + p.Runtime)

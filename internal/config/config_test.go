@@ -46,6 +46,7 @@ secrets: {master_key_file: master, payload_key_file: payload}
 object_store: {endpoint: minio:9000, bucket: snaps, access_key_file: ak, secret_key_file: sk}
 execd: {image: example/execd:1}
 namespaces: [{name: a}, {name: b, soft_cap: 2, owner: deployment/anchor}]
+runtimes_version: 1
 clients:
   a: {key_file: key-a, runtimes: [r1]}
 runtimes:
@@ -141,12 +142,19 @@ func TestExamples(t *testing.T) {
 				_ = os.WriteFile(tmp, raw, 0o600)
 				r.Template = tmp
 			}
-			if err := c.loadRuntime(r, ns); err != nil {
+			tmpl, err := os.ReadFile(c.path(r.Template))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := buildRuntime(r, tmpl, c.Execd, ns); err != nil {
 				t.Fatalf("%s: runtime %s: %v", dir, name, err)
 			}
 		}
-		if err := c.checkModelEgress(); err != nil {
+		if err := checkRuntimes(c.Runtimes, c.Namespaces); err != nil {
 			t.Fatalf("%s: %v", dir, err)
+		}
+		if c.RuntimesVersion < 1 {
+			t.Fatalf("%s: no runtimes_version", dir)
 		}
 		if dir == "../../deploy/examples" {
 			if oma := c.Runtimes["oma"]; oma == nil || oma.ModelEgress {

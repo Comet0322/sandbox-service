@@ -18,6 +18,7 @@ import (
 
 	"github.com/Comet0322/sandbox-service/internal/config"
 	"github.com/Comet0322/sandbox-service/internal/objstore"
+	"github.com/Comet0322/sandbox-service/internal/runtimes"
 	"github.com/Comet0322/sandbox-service/internal/secret"
 	"github.com/Comet0322/sandbox-service/internal/store"
 )
@@ -37,6 +38,7 @@ type Engine interface {
 
 type Server struct {
 	cfg  *config.Config
+	rts  *runtimes.Source
 	st   *store.Store
 	keys *secret.Keys
 	obj  *objstore.Store
@@ -45,8 +47,10 @@ type Server struct {
 	now  func() time.Time
 }
 
-func New(cfg *config.Config, st *store.Store, keys *secret.Keys, obj *objstore.Store, eng Engine, log *slog.Logger) *Server {
-	return &Server{cfg: cfg, st: st, keys: keys, obj: obj, eng: eng, log: log, now: time.Now}
+// New makes the API. Runtime settings come from rts, never from cfg's
+// runtimes (ADR 0005); cfg gives the clients.
+func New(cfg *config.Config, rts *runtimes.Source, st *store.Store, keys *secret.Keys, obj *objstore.Store, eng Engine, log *slog.Logger) *Server {
+	return &Server{cfg: cfg, rts: rts, st: st, keys: keys, obj: obj, eng: eng, log: log, now: time.Now}
 }
 
 // Handler routes /v1.
@@ -148,7 +152,7 @@ type sandboxJSON struct {
 func ts(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 
 func (s *Server) sandboxJSON(sb *store.Sandbox, withCredential bool) sandboxJSON {
-	rt := s.cfg.Runtimes[sb.Runtime]
+	rt := s.rts.Get(sb.Runtime)
 	out := sandboxJSON{
 		ID:         sb.ID,
 		Status:     status{State: sb.State, Reason: sb.Reason, Message: sb.Message, LastTransitionAt: ts(sb.TransitionAt)},
@@ -325,7 +329,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 	for _, n := range cl.Runtimes {
 		allowed = allowed || n == rtName
 	}
-	rt := s.cfg.Runtimes[rtName]
+	rt := s.rts.Get(rtName)
 	if !allowed || rt == nil {
 		writeErr(w, http.StatusForbidden, "FORBIDDEN", "runtime "+rtName+" is not available to this client")
 		return
@@ -494,7 +498,7 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request, _ string, cl *c
 	}
 	out := resolveJSON{SandboxID: sb.ID, Client: sb.Client, Runtime: sb.Runtime, Namespace: sb.Namespace, Pod: sb.Pod,
 		Metadata: sb.Metadata, Generation: sb.Generation, State: sb.State}
-	if rt := s.cfg.Runtimes[sb.Runtime]; rt != nil {
+	if rt := s.rts.Get(sb.Runtime); rt != nil {
 		out.ServiceAccount = rt.ServiceAccount
 	}
 	if out.Metadata == nil {
@@ -622,7 +626,7 @@ func (s *Server) pause(w http.ResponseWriter, r *http.Request, client string, _ 
 	if !ok {
 		return
 	}
-	if rt := s.cfg.Runtimes[sb.Runtime]; rt == nil || rt.Snapshot == nil {
+	if rt := s.rts.Get(sb.Runtime); rt == nil || rt.Snapshot == nil {
 		writeErr(w, http.StatusConflict, "CONFLICT", "runtime "+sb.Runtime+" keeps no snapshot, so its sandboxes cannot pause")
 		return
 	}
@@ -691,7 +695,7 @@ func (s *Server) renew(w http.ResponseWriter, r *http.Request, client string, _ 
 		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "expiresAt is not an RFC 3339 time")
 		return
 	}
-	rt := s.cfg.Runtimes[sb.Runtime]
+	rt := s.rts.Get(sb.Runtime)
 	now := s.now()
 	if !at.After(now) {
 		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "expiresAt is in the past")
@@ -729,12 +733,12 @@ func (s *Server) endpoint(w http.ResponseWriter, r *http.Request, client string,
 		return
 	}
 	port, err := strconv.Atoi(r.PathValue("port"))
-	rt := s.cfg.Runtimes[sb.Runtime]
+	rt := s.rts.Get(sb.Runtime)
 	// OpenSandbox's SDK resolves its egress sidecar's endpoint on every
 	// create, and uses it only for network policy calls, which this service
 	// does not support: answer it, and the gateway refuses what is sent.
 	sdkEgress := port == sdkEgressPort
-	if err != nil || rt == nil || (!rt.HasPort(port, s.cfg.Execd.Port) && !sdkEgress) {
+	if err != nil || rt == nil || (!rt.HasPort(port, rt.ExecdSpec.Port) && !sdkEgress) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "port "+r.PathValue("port")+" is not open in runtime "+sb.Runtime)
 		return
 	}
@@ -766,7 +770,7 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request, client s
 		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "mode "+req.Mode+" is not supported: snapshots keep files only")
 		return
 	}
-	rt := s.cfg.Runtimes[sb.Runtime]
+	rt := s.rts.Get(sb.Runtime)
 	if rt == nil || rt.Snapshot == nil {
 		writeErr(w, http.StatusConflict, "CONFLICT", "runtime "+sb.Runtime+" keeps no snapshot")
 		return

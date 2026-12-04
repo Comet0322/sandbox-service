@@ -31,7 +31,7 @@ func TestPlanWarm(t *testing.T) {
 			pod("new", "bound", "s4", 0), pod("new", "bound", "s5", 0)}, 0, 1},
 		{"deleting pods count against max", []*store.Pod{pod("new", "deleting", "", 0), pod("new", "deleting", "", 0), pod("new", "deleting", "", 0),
 			pod("new", "deleting", "", 0), pod("new", "deleting", "", 0), pod("new", "deleting", "", 0)}, 0, 0},
-		{"too old is stale", []*store.Pod{pod("new", "ready", "", 25 * time.Hour), pod("new", "ready", "", 0), pod("new", "ready", "", 0), pod("new", "ready", "", 0)}, 1, 1},
+		{"too old is stale", []*store.Pod{pod("new", "ready", "", 25*time.Hour), pod("new", "ready", "", 0), pod("new", "ready", "", 0), pod("new", "ready", "", 0)}, 1, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

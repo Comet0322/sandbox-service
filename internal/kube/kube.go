@@ -270,11 +270,11 @@ func (c *Client) Render(cfg *config.Config, rt *config.Runtime, keys *secret.Key
 	if rt.InWorkload() {
 		injectExecd(cfg, rt, pd, verifier, sc)
 	}
-	port := int32(rt.ServicePort(cfg.Execd.Port))
+	port := int32(rt.ServicePort(rt.ExecdSpec.Port))
 	s.Containers = append(s.Containers, corev1.Container{
 		Name:            config.ExecdContainer,
-		Image:           cfg.Execd.Image,
-		ImagePullPolicy: corev1.PullPolicy(cfg.Execd.ImagePullPolicy),
+		Image:           rt.ExecdSpec.Image,
+		ImagePullPolicy: corev1.PullPolicy(rt.ExecdSpec.ImagePullPolicy),
 		Args:            []string{"--init-auth", "--port", strconv.Itoa(int(port))},
 		Env:             []corev1.EnvVar{verifier},
 		Ports:           []corev1.ContainerPort{{Name: "execd-service", ContainerPort: port}},
@@ -290,8 +290,8 @@ func (c *Client) Render(cfg *config.Config, rt *config.Runtime, keys *secret.Key
 	if ps.RestoreURL != "" && rt.Snapshot != nil {
 		s.InitContainers = append(s.InitContainers, corev1.Container{
 			Name:            config.RestoreContainer,
-			Image:           cfg.Execd.Image,
-			ImagePullPolicy: corev1.PullPolicy(cfg.Execd.ImagePullPolicy),
+			Image:           rt.ExecdSpec.Image,
+			ImagePullPolicy: corev1.PullPolicy(rt.ExecdSpec.ImagePullPolicy),
 			Command:         []string{"/bin/sh", "-c", RestoreScript},
 			Env: []corev1.EnvVar{
 				{Name: "SNAPSHOT_URL", Value: ps.RestoreURL},
@@ -334,8 +334,8 @@ func injectExecd(cfg *config.Config, rt *config.Runtime, pd *corev1.Pod, verifie
 	mount := corev1.VolumeMount{Name: config.ExecdBinVolume, MountPath: ExecdDir}
 	s.InitContainers = append([]corev1.Container{{
 		Name:            config.ExecdInstallContainer,
-		Image:           cfg.Execd.Image,
-		ImagePullPolicy: corev1.PullPolicy(cfg.Execd.ImagePullPolicy),
+		Image:           rt.ExecdSpec.Image,
+		ImagePullPolicy: corev1.PullPolicy(rt.ExecdSpec.ImagePullPolicy),
 		Command:         []string{"sh", "-c", "cp /usr/local/bin/execd " + ExecdDir + "/execd && mkdir -p " + ExecdDir + "/tmp"},
 		Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m"), corev1.ResourceMemory: resource.MustParse("16Mi")},
@@ -345,7 +345,7 @@ func injectExecd(cfg *config.Config, rt *config.Runtime, pd *corev1.Pod, verifie
 		VolumeMounts:    []corev1.VolumeMount{mount},
 	}}, s.InitContainers...)
 	w := &s.Containers[rt.Workload]
-	port := cfg.Execd.Port
+	port := rt.ExecdSpec.Port
 	orig := append(append([]string{}, w.Command...), w.Args...)
 	args := []string{ExecdDir + "/execd", "--init", "--init-auth", "--port", strconv.Itoa(port)}
 	if rt.Start == "on_bind" {

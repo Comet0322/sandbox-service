@@ -24,6 +24,7 @@ import (
 	"github.com/Comet0322/sandbox-service/internal/config"
 	"github.com/Comet0322/sandbox-service/internal/execd"
 	"github.com/Comet0322/sandbox-service/internal/metrics"
+	"github.com/Comet0322/sandbox-service/internal/runtimes"
 	"github.com/Comet0322/sandbox-service/internal/secret"
 	"github.com/Comet0322/sandbox-service/internal/store"
 )
@@ -42,6 +43,7 @@ const (
 
 type Gateway struct {
 	cfg  *config.Config
+	rts  *runtimes.Source
 	st   *store.Store
 	keys *secret.Keys
 	m    *metrics.Metrics
@@ -60,7 +62,8 @@ type cached struct {
 	at time.Time
 }
 
-func New(cfg *config.Config, st *store.Store, keys *secret.Keys, m *metrics.Metrics, log *slog.Logger) *Gateway {
+// New makes the gateway; the runtimes' ports and execd come from rts.
+func New(cfg *config.Config, rts *runtimes.Source, st *store.Store, keys *secret.Keys, m *metrics.Metrics, log *slog.Logger) *Gateway {
 	tr := &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		MaxIdleConns:          512,
@@ -68,7 +71,7 @@ func New(cfg *config.Config, st *store.Store, keys *secret.Keys, m *metrics.Metr
 		IdleConnTimeout:       90 * time.Second,
 		ExpectContinueTimeout: time.Second,
 	}
-	return &Gateway{cfg: cfg, st: st, keys: keys, m: m, log: log, tr: tr,
+	return &Gateway{cfg: cfg, rts: rts, st: st, keys: keys, m: m, log: log, tr: tr,
 		cache: map[string]cached{}, activity: map[string]time.Time{}, parked: map[string]int{}}
 }
 
@@ -214,8 +217,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, "UNAVAILABLE", "the sandbox record cannot be read")
 		return
 	}
-	runtime := g.cfg.Runtimes[sb.Runtime]
-	if runtime == nil || !runtime.HasPort(rt.port, g.cfg.Execd.Port) {
+	runtime := g.rts.Get(sb.Runtime)
+	if runtime == nil || !runtime.HasPort(rt.port, runtime.ExecdSpec.Port) {
 		g.m.Request("not_found")
 		fail(w, http.StatusNotFound, "NOT_FOUND", "port not open")
 		return
@@ -348,7 +351,10 @@ func (g *Gateway) wake(w http.ResponseWriter, r *http.Request, sb *store.Sandbox
 
 func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, sb *store.Sandbox, rt route) {
 	target := &url.URL{Scheme: "http", Host: net.JoinHostPort(sb.PodIP, strconv.Itoa(rt.port))}
-	execdPort := rt.port == g.cfg.Execd.Port
+	execdPort := false
+	if r := g.rts.Get(sb.Runtime); r != nil {
+		execdPort = rt.port == r.ExecdSpec.Port
+	}
 	ticket := ""
 	if execdPort {
 		ticket = g.keys.Execd(sb.ID, sb.Generation)

@@ -28,6 +28,7 @@ import (
 	"github.com/Comet0322/sandbox-service/internal/kube"
 	"github.com/Comet0322/sandbox-service/internal/metrics"
 	"github.com/Comet0322/sandbox-service/internal/objstore"
+	"github.com/Comet0322/sandbox-service/internal/runtimes"
 	"github.com/Comet0322/sandbox-service/internal/secret"
 	"github.com/Comet0322/sandbox-service/internal/store"
 )
@@ -72,10 +73,44 @@ func run(cfgPath, role, apiAddr, gwAddr, adminAddr string, log *slog.Logger) err
 	}
 	defer st.Close()
 	m := metrics.New()
+	// Runtime settings: control stores its config.yaml's when they are a
+	// newer version; every replica runs on the newest stored set it can
+	// read, and looks for a newer one every 5 seconds (ADR 0005).
+	if control {
+		host, _ := os.Hostname()
+		if err := runtimes.Publish(ctx, st, cfg.RuntimeSet(), cfg.Namespaces, host, log); err != nil {
+			return err
+		}
+	}
+	rts := runtimes.New(st, cfg.Namespaces, log, nil)
+	wait, cancelWait := context.WithTimeout(ctx, 2*time.Minute)
+	err = rts.Wait(wait)
+	cancelWait()
+	if err != nil {
+		return err
+	}
+	go rts.Run(ctx)
+	go func() {
+		t := time.NewTicker(runtimes.PollEvery)
+		defer t.Stop()
+		for {
+			s := rts.Status()
+			m.RuntimeSet(s.Version, s.Behind != "")
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
 	ready := func() error { return st.Ping(ctx) }
 	admin := http.NewServeMux()
 	admin.Handle("GET /metrics", m.Handler())
 	admin.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	admin.HandleFunc("GET /v1/admin/runtimes", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(rts.Status())
+	})
 
 	var servers []*http.Server
 	if control {
@@ -102,13 +137,13 @@ func run(cfgPath, role, apiAddr, gwAddr, adminAddr string, log *slog.Logger) err
 				eng.Nudge()
 			}
 		})
-		eng = engine.New(cfg, st, kc, keys, obj, m, log)
+		eng = engine.New(cfg, rts, st, kc, keys, obj, m, log)
 		for _, ns := range kc.Start(ctx, 10*time.Second) {
 			eng.Unhealthy(ns, "the service cannot list pods in "+ns+": check its RoleBinding there")
 			log.Error("namespace unhealthy", "namespace", ns, "reason", "pods cannot be listed")
 		}
 		go eng.Run(ctx)
-		srv := api.New(cfg, st, keys, obj, eng, log)
+		srv := api.New(cfg, rts, st, keys, obj, eng, log)
 		servers = append(servers, &http.Server{Addr: apiAddr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second})
 		admin.HandleFunc("GET /v1/admin/inventory", func(w http.ResponseWriter, r *http.Request) {
 			pods, err := st.Pods(r.Context())
@@ -117,11 +152,11 @@ func run(cfgPath, role, apiAddr, gwAddr, adminAddr string, log *slog.Logger) err
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"namespaces": eng.Health(), "pods": pods})
+			_ = json.NewEncoder(w).Encode(map[string]any{"runtimes": rts.Status(), "namespaces": eng.Health(), "pods": pods})
 		})
 	}
 	if gw {
-		g := gateway.New(cfg, st, keys, m, log)
+		g := gateway.New(cfg, rts, st, keys, m, log)
 		go g.Run(ctx)
 		servers = append(servers, &http.Server{Addr: gwAddr, Handler: g, ReadHeaderTimeout: 10 * time.Second})
 	}

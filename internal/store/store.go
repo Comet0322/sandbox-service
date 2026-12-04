@@ -867,3 +867,109 @@ func (s *Store) InsertPauseSnapshot(ctx context.Context, sn *Snapshot) error {
 		sn.ID, sn.Client, sn.Runtime, sn.SandboxID, sn.ObjectKey, sn.CreatedAt)
 	return err
 }
+
+// ---- runtime sets ---------------------------------------------------------
+
+// RuntimeSetRow is one stored version of the runtimes and execd.
+type RuntimeSetRow struct {
+	Version   int64
+	Format    int
+	Digest    string
+	Document  []byte
+	WrittenBy string
+	WrittenAt time.Time
+}
+
+const runtimeSetCols = `version, format, digest, document::text, written_by, written_at`
+
+func scanRuntimeSet(row pgx.Row) (*RuntimeSetRow, error) {
+	var r RuntimeSetRow
+	var doc string
+	err := row.Scan(&r.Version, &r.Format, &r.Digest, &doc, &r.WrittenBy, &r.WrittenAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	r.Document = []byte(doc)
+	return &r, err
+}
+
+// PublishRuntimeSet stores r when its version is higher than every stored
+// one. It returns the row stored under r's version afterwards (r itself
+// when published; another when the version was stored before), or nil
+// when a higher version is stored and r's never was.
+func (s *Store) PublishRuntimeSet(ctx context.Context, r *RuntimeSetRow) (published bool, same *RuntimeSetRow, err error) {
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('sandbox-service:runtime-sets'))`); err != nil {
+			return err
+		}
+		got, err := scanRuntimeSet(tx.QueryRow(ctx, `SELECT `+runtimeSetCols+` FROM runtime_sets WHERE version = $1`, r.Version))
+		if err == nil {
+			same = got
+			return nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		var newest int64
+		if err := tx.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM runtime_sets`).Scan(&newest); err != nil {
+			return err
+		}
+		if r.Version <= newest {
+			return nil
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO runtime_sets (version, format, digest, document, written_by) VALUES ($1, $2, $3, $4::jsonb, $5)`,
+			r.Version, r.Format, r.Digest, string(r.Document), r.WrittenBy); err != nil {
+			return err
+		}
+		published, same = true, r
+		return nil
+	})
+	return published, same, err
+}
+
+// RuntimeSets returns the newest stored set, and the newest one in a
+// format of at most maxFormat (the same row when it qualifies); nil when
+// there is none.
+func (s *Store) RuntimeSets(ctx context.Context, maxFormat int) (newest, readable *RuntimeSetRow, err error) {
+	newest, err = scanRuntimeSet(s.db.QueryRow(ctx, `SELECT `+runtimeSetCols+` FROM runtime_sets ORDER BY version DESC LIMIT 1`))
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if newest.Format <= maxFormat {
+		return newest, newest, nil
+	}
+	readable, err = scanRuntimeSet(s.db.QueryRow(ctx, `SELECT `+runtimeSetCols+` FROM runtime_sets WHERE format <= $1
+		ORDER BY version DESC LIMIT 1`, maxFormat))
+	if errors.Is(err, ErrNotFound) {
+		return newest, nil, nil
+	}
+	return newest, readable, err
+}
+
+// RuntimeSet reads one stored version.
+func (s *Store) RuntimeSet(ctx context.Context, version int64) (*RuntimeSetRow, error) {
+	return scanRuntimeSet(s.db.QueryRow(ctx, `SELECT `+runtimeSetCols+` FROM runtime_sets WHERE version = $1`, version))
+}
+
+// ---- warm creations -------------------------------------------------------
+
+// WarmCreationsLastMinute counts the warm pods created for runtime in the
+// last minute by the database's clock (replicas' clocks may differ), and
+// forgets entries older than ten minutes.
+func (s *Store) WarmCreationsLastMinute(ctx context.Context, runtime string) (int, error) {
+	if _, err := s.db.Exec(ctx, `DELETE FROM warm_creations WHERE created_at < now() - interval '10 minutes'`); err != nil {
+		return 0, err
+	}
+	var n int
+	err := s.db.QueryRow(ctx, `SELECT count(*) FROM warm_creations WHERE runtime = $1 AND created_at >= now() - interval '1 minute'`, runtime).Scan(&n)
+	return n, err
+}
+
+// WarmCreated records a warm pod created for runtime.
+func (s *Store) WarmCreated(ctx context.Context, runtime string) error {
+	_, err := s.db.Exec(ctx, `INSERT INTO warm_creations (runtime) VALUES ($1)`, runtime)
+	return err
+}

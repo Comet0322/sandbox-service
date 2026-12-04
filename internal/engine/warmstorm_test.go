@@ -36,6 +36,7 @@ import (
 	"github.com/Comet0322/sandbox-service/internal/config"
 	"github.com/Comet0322/sandbox-service/internal/kube"
 	"github.com/Comet0322/sandbox-service/internal/metrics"
+	"github.com/Comet0322/sandbox-service/internal/runtimes"
 	"github.com/Comet0322/sandbox-service/internal/secret"
 	"github.com/Comet0322/sandbox-service/internal/store"
 )
@@ -143,11 +144,13 @@ spec:
       command: ["tail", "-f", "/dev/null"]
 `
 
-// stormRuntime is one configuration of the runtime r1.
+// stormRuntime is one configuration file's runtime r1, at a version.
 type stormRuntime struct {
+	version        int64
 	image          string // the template's image: a different one is another pod
 	warm, max      int
 	maxUnavailable string
+	perMinute      int
 }
 
 func stormConfig(t *testing.T, dbURL string, execdPort int, r stormRuntime) *config.Config {
@@ -165,9 +168,12 @@ func stormConfig(t *testing.T, dbURL string, execdPort int, r stormRuntime) *con
 	w("sk", "sealed-"+secret.RandomID(4))
 	w("key-a", "client-a-key-"+secret.RandomID(8))
 	w("pod.yaml", fmt.Sprintf(stormTemplate, r.image))
-	mu := ""
+	extra := ""
 	if r.maxUnavailable != "" {
-		mu = "\n    max_unavailable: " + strconv.Quote(r.maxUnavailable)
+		extra += "\n    max_unavailable: " + strconv.Quote(r.maxUnavailable)
+	}
+	if r.perMinute != 0 {
+		extra += "\n    max_creates_per_minute: " + strconv.Itoa(r.perMinute)
 	}
 	w("config.yaml", fmt.Sprintf(`instance: storm
 gateway_host: gw.example:8081
@@ -178,13 +184,14 @@ execd: {image: example/execd:1, port: %d}
 namespaces: [{name: sb}]
 clients:
   a: {key_file: key-a, runtimes: [r1]}
+runtimes_version: %d
 runtimes:
   r1:
     template: pod.yaml
     namespaces: [sb]
     warm: %d
     max: %d%s
-`, execdPort, r.warm, r.max, mu))
+`, execdPort, r.version, r.warm, r.max, extra))
 	c, err := config.Load(filepath.Join(dir, "config.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -212,14 +219,30 @@ func freshDB(t *testing.T, admin string) string {
 	return admin[:i+1] + name + q
 }
 
-// startReplica runs one control replica until the returned stop is called.
-func startReplica(t *testing.T, fc *fakeCluster, cfg *config.Config) (stop func()) {
+// replica is one running control replica.
+type replica struct {
+	rts  *runtimes.Source
+	stop func()
+}
+
+// startReplica runs one control replica as main does: it stores its
+// file's runtime set when that is newer, then runs on the stored one.
+func startReplica(t *testing.T, fc *fakeCluster, cfg *config.Config) *replica {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	st, err := store.Open(ctx, cfg.Database.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := runtimes.Publish(ctx, st, cfg.RuntimeSet(), cfg.Namespaces, "replica-"+secret.RandomID(3), log); err != nil {
+		t.Fatal(err)
+	}
+	rts := runtimes.New(st, cfg.Namespaces, log, nil)
+	if err := rts.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	go rts.Run(ctx)
 	keys, err := secret.New(cfg.Secrets.Master, cfg.Secrets.Payload)
 	if err != nil {
 		t.Fatal(err)
@@ -230,7 +253,7 @@ func startReplica(t *testing.T, fc *fakeCluster, cfg *config.Config) (stop func(
 			e.Nudge()
 		}
 	})
-	e := New(cfg, st, kc, keys, nil, metrics.New(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	e := New(cfg, rts, st, kc, keys, nil, metrics.New(), log)
 	eng.Store(e)
 	if bad := kc.Start(ctx, 10*time.Second); len(bad) > 0 {
 		t.Fatalf("informer not synced: %v", bad)
@@ -238,7 +261,7 @@ func startReplica(t *testing.T, fc *fakeCluster, cfg *config.Config) (stop func(
 	done := make(chan struct{})
 	go func() { e.Run(ctx); close(done) }()
 	var once sync.Once
-	stop = func() {
+	stop := func() {
 		once.Do(func() {
 			cancel()
 			<-done
@@ -246,7 +269,7 @@ func startReplica(t *testing.T, fc *fakeCluster, cfg *config.Config) (stop func(
 		})
 	}
 	t.Cleanup(stop)
-	return stop
+	return &replica{rts: rts, stop: stop}
 }
 
 func stormSeconds() time.Duration {
@@ -285,84 +308,145 @@ func readyRows(t *testing.T, url, hash string) int {
 	return n
 }
 
-// TestWarmStormTogether: replicas of different configurations of the same
-// pod run together for the whole case.
-func TestWarmStormTogether(t *testing.T) {
+func waitFor(t *testing.T, within time.Duration, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("after %s: %s", within, what)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// TestWarmStormRollout runs control replicas of one version, waits for
+// their warm pool, then starts replicas of the next version, with the old
+// ones still running (a rolling update) or stopped first (Recreate). Every
+// replica runs on the newest stored set, so the pool moves once: the pods
+// created for the new version are exactly what it needs, never more than
+// max exist at once, and a template change replaces at most
+// max_unavailable pods at a time.
+func TestWarmStormRollout(t *testing.T) {
+	v1 := stormRuntime{version: 1, image: "example/work:1", warm: 3, max: 10}
+	tmpl1 := stormRuntime{version: 1, image: "example/work:1", warm: 4, max: 6, maxUnavailable: "25%", perMinute: 20}
 	cases := []struct {
-		name    string
-		reps    []stormRuntime
-		creates int // exactly this many pods are created
+		name          string
+		before, after []stormRuntime
+		recreate      bool
+		creates       int // pods created after the new version starts
+		newHash       bool
 	}{
-		{"same settings on two replicas", []stormRuntime{{"example/work:1", 3, 10, ""}, {"example/work:1", 3, 10, ""}}, 3},
-		{"only warm changed, old x2 + new x1", []stormRuntime{{"example/work:1", 3, 10, ""}, {"example/work:1", 3, 10, ""}, {"example/work:1", 5, 10, ""}}, 5},
-		{"only warm changed, old x1 + new x2", []stormRuntime{{"example/work:1", 3, 10, ""}, {"example/work:1", 5, 10, ""}, {"example/work:1", 5, 10, ""}}, 5},
-		{"only max changed", []stormRuntime{{"example/work:1", 3, 10, ""}, {"example/work:1", 3, 12, ""}}, 3},
+		{"same settings, two replicas, no change", []stormRuntime{v1, v1}, nil, false, 0, false},
+		{"rolling: warm 3 -> 5, old x2 + new x1",
+			[]stormRuntime{v1, v1}, []stormRuntime{{version: 2, image: "example/work:1", warm: 5, max: 10}}, false, 2, false},
+		{"rolling: warm 3 -> 5, old x1 + new x2", []stormRuntime{v1},
+			[]stormRuntime{{version: 2, image: "example/work:1", warm: 5, max: 10}, {version: 2, image: "example/work:1", warm: 5, max: 10}}, false, 2, false},
+		{"rolling: only max changed", []stormRuntime{v1, v1}, []stormRuntime{{version: 2, image: "example/work:1", warm: 3, max: 12}}, false, 0, false},
+		{"rolling: template changed, old x2 + new x2", []stormRuntime{tmpl1, tmpl1},
+			[]stormRuntime{{version: 2, image: "example/work:2", warm: 4, max: 6, maxUnavailable: "25%", perMinute: 20},
+				{version: 2, image: "example/work:2", warm: 4, max: 6, maxUnavailable: "25%", perMinute: 20}}, false, 4, true},
+		{"recreate: template changed", []stormRuntime{tmpl1, tmpl1},
+			[]stormRuntime{{version: 2, image: "example/work:2", warm: 4, max: 6, maxUnavailable: "25%", perMinute: 20}}, true, 4, true},
+		{"rolling: rollback is the old template at a new version",
+			[]stormRuntime{{version: 7, image: "example/work:2", warm: 4, max: 6, maxUnavailable: "25%", perMinute: 20}},
+			[]stormRuntime{{version: 8, image: "example/work:1", warm: 4, max: 6, maxUnavailable: "25%", perMinute: 20}}, false, 4, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			db := stormDB(t)
 			port := fakeExecd(t)
 			fc := newFakeCluster(time.Second, 5*time.Second)
-			lowest := tc.reps[0].max
-			for _, r := range tc.reps {
+			var old []*replica
+			for _, r := range tc.before {
+				old = append(old, startReplica(t, fc, stormConfig(t, db, port, r)))
+			}
+			oldCfg := stormConfig(t, db, port, tc.before[0])
+			waitFor(t, stormSeconds(), "the first pool never filled", func() bool {
+				return readyRows(t, db, oldCfg.Runtimes["r1"].Hash) >= tc.before[0].warm
+			})
+			if tc.recreate {
+				for _, r := range old {
+					r.stop()
+				}
+			}
+			before := fc.creates.Load()
+			want, limit := tc.before[0], tc.before[0].max
+			for _, r := range tc.after {
 				startReplica(t, fc, stormConfig(t, db, port, r))
-				lowest = min(lowest, r.max)
+				want, limit = r, min(limit, r.max)
 			}
-			time.Sleep(stormSeconds())
-			exist, peak, _ := fc.counts()
-			t.Logf("creates=%d exist=%d peak=%d", fc.creates.Load(), exist, peak)
-			if n := int(fc.creates.Load()); n != tc.creates {
-				t.Errorf("%d pods created, want %d", n, tc.creates)
+			if len(tc.after) > 0 {
+				newCfg := stormConfig(t, db, port, want)
+				waitFor(t, 3*stormSeconds(), "the pool never moved to the new version", func() bool {
+					return readyRows(t, db, newCfg.Runtimes["r1"].Hash) >= want.warm &&
+						(!tc.newHash || readyRows(t, db, oldCfg.Runtimes["r1"].Hash) == 0)
+				})
 			}
-			if peak > lowest {
-				t.Errorf("%d pods existed at once, max is %d", peak, lowest)
+			time.Sleep(stormSeconds()) // then nothing more may happen
+			for _, r := range old {
+				// Old replicas follow the stored set within a poll.
+				if !tc.recreate && len(tc.after) > 0 && r.rts.Current().Version != want.version {
+					t.Errorf("an old replica runs version %d, not %d", r.rts.Current().Version, want.version)
+				}
+			}
+			exist, peak, peakTerm := fc.counts()
+			created := int(fc.creates.Load() - before)
+			t.Logf("after the new version: creates=%d; exist=%d peak=%d peak-terminating=%d", created, exist, peak, peakTerm)
+			if created != tc.creates {
+				t.Errorf("%d pods created for the new version, want %d", created, tc.creates)
+			}
+			if peak > limit {
+				t.Errorf("%d pods existed at once, max is %d", peak, limit)
+			}
+			if mu := oldCfg.Runtimes["r1"].MaxUnavailableCount(); tc.newHash && peakTerm > mu {
+				t.Errorf("%d pods were being replaced at once, max_unavailable is %d", peakTerm, mu)
 			}
 		})
 	}
 }
 
-// TestWarmStormTemplateChange: the template changes and control is
-// replaced (old replicas stop, new ones start, as with Recreate). The warm
-// pods move to the new template in batches of max_unavailable, never more
-// than max at once.
-func TestWarmStormTemplateChange(t *testing.T) {
+// TestWarmStormThrottle: max_creates_per_minute holds a pool back.
+func TestWarmStormThrottle(t *testing.T) {
 	db := stormDB(t)
-	port := fakeExecd(t)
 	fc := newFakeCluster(time.Second, 5*time.Second)
-	old := stormRuntime{"example/work:1", 4, 6, "25%"}
-	stopOld := startReplica(t, fc, stormConfig(t, db, port, old))
-	oldCfg := stormConfig(t, db, port, old)
-	deadline := time.Now().Add(stormSeconds())
-	for readyRows(t, db, oldCfg.Runtimes["r1"].Hash) < 4 {
-		if time.Now().After(deadline) {
-			t.Fatal("the old pool never filled")
-		}
-		time.Sleep(200 * time.Millisecond)
+	startReplica(t, fc, stormConfig(t, db, fakeExecd(t), stormRuntime{version: 1, image: "example/work:1", warm: 6, max: 10, perMinute: 2}))
+	time.Sleep(stormSeconds())
+	if n := fc.creates.Load(); n != 2 {
+		t.Fatalf("%d pods created in %s, max_creates_per_minute is 2", n, stormSeconds())
 	}
-	stopOld()
-	before := fc.creates.Load()
-	next := stormRuntime{"example/work:2", 4, 6, "25%"}
-	newCfg := stormConfig(t, db, port, next)
-	startReplica(t, fc, newCfg)
-	startReplica(t, fc, stormConfig(t, db, port, next))
-	deadline = time.Now().Add(3 * stormSeconds())
-	for readyRows(t, db, newCfg.Runtimes["r1"].Hash) < 4 || readyRows(t, db, oldCfg.Runtimes["r1"].Hash) > 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("not replaced: %d new ready, %d old", readyRows(t, db, newCfg.Runtimes["r1"].Hash), readyRows(t, db, oldCfg.Runtimes["r1"].Hash))
-		}
-		time.Sleep(200 * time.Millisecond)
+}
+
+// TestWarmStormBehind: a set stored in a format this build cannot read
+// leaves its replicas on the set they run, and off the warm pools.
+func TestWarmStormBehind(t *testing.T) {
+	db := stormDB(t)
+	st, err := store.Open(context.Background(), db)
+	if err != nil {
+		t.Fatal(err)
 	}
-	time.Sleep(6 * time.Second) // the last old pods finish terminating
-	exist, peak, peakTerm := fc.counts()
-	created := fc.creates.Load() - before
-	t.Logf("replacement: creates=%d exist=%d peak=%d peak-terminating=%d", created, exist, peak, peakTerm)
-	if created != 4 {
-		t.Errorf("%d pods created for the new template, want 4", created)
+	defer st.Close()
+	fc := newFakeCluster(time.Second, 5*time.Second)
+	port := fakeExecd(t)
+	cfg := stormConfig(t, db, port, stormRuntime{version: 1, image: "example/work:1", warm: 3, max: 10})
+	doc, _ := cfg.RuntimeSet().Document()
+	if _, _, err := st.PublishRuntimeSet(context.Background(), &store.RuntimeSetRow{Version: 1, Format: config.RuntimeSetFormat,
+		Digest: cfg.RuntimeSet().Digest, Document: doc, WrittenBy: "test"}); err != nil {
+		t.Fatal(err)
 	}
-	if peak > next.max {
-		t.Errorf("%d pods existed at once, max is %d", peak, next.max)
+	future := strings.Replace(string(doc), `"format":1`, `"format":99`, 1)
+	future = strings.Replace(future, `"version":1`, `"version":2`, 1)
+	if _, _, err := st.PublishRuntimeSet(context.Background(), &store.RuntimeSetRow{Version: 2, Format: 99, Digest: "future",
+		Document: []byte(future), WrittenBy: "a newer build"}); err != nil {
+		t.Fatal(err)
 	}
-	if want := newCfg.Runtimes["r1"].MaxUnavailableCount(); peakTerm > want {
-		t.Errorf("%d pods were being replaced at once, max_unavailable is %d", peakTerm, want)
+	r := startReplica(t, fc, cfg)
+	time.Sleep(stormSeconds() / 2)
+	s := r.rts.Status()
+	t.Logf("status %+v, creates %d", s, fc.creates.Load())
+	if s.Version != 1 || s.Newest != 2 || !strings.Contains(s.Behind, "format 99") {
+		t.Fatalf("status %+v", s)
+	}
+	if n := fc.creates.Load(); n != 0 {
+		t.Fatalf("a replica behind created %d warm pods", n)
 	}
 }

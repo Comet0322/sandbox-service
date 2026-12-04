@@ -16,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/Comet0322/sandbox-service/internal/config"
+	"github.com/Comet0322/sandbox-service/internal/runtimes"
 	"github.com/Comet0322/sandbox-service/internal/secret"
 	"github.com/Comet0322/sandbox-service/internal/store"
 )
@@ -44,11 +45,13 @@ func contractServer(t *testing.T) *Server {
 	}
 	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "work", Image: "example/work:1",
 		Command: []string{"tail"}, Args: []string{"-f", "/dev/null"}}}}}
+	ex := config.Execd{Image: "example/execd:1", Port: config.DefaultExecdPort}
 	rt := &config.Runtime{Name: "generic", Pod: pod, Credential: &config.Credential{Env: "SANDBOX_CREDENTIAL"},
-		Snapshot: &config.Snapshot{Volume: "home"}}
-	cfg := &config.Config{GatewayHost: "127.0.0.1:18091", Execd: config.Execd{Port: config.DefaultExecdPort},
-		Runtimes: map[string]*config.Runtime{"generic": rt}}
-	return &Server{cfg: cfg, keys: keys, now: time.Now}
+		Snapshot: &config.Snapshot{Volume: "home"}, ExecdSpec: ex}
+	cfg := &config.Config{GatewayHost: "127.0.0.1:18091"}
+	rts := runtimes.Fixed(&config.RuntimeSet{Format: config.RuntimeSetFormat, Version: 1, Execd: ex,
+		Runtimes: map[string]*config.Runtime{"generic": rt}})
+	return &Server{cfg: cfg, rts: rts, keys: keys, now: time.Now}
 }
 
 // rendered is one response as the handlers write it.

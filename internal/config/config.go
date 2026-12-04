@@ -74,16 +74,23 @@ type Config struct {
 	Instance string `json:"instance"`
 	// GatewayHost is what endpoints return: host[:port], without a scheme,
 	// as clients reach the gateway.
-	GatewayHost string              `json:"gateway_host"`
-	Database    Database            `json:"database"`
-	Secrets     Secrets             `json:"secrets"`
-	ObjectStore ObjectStore         `json:"object_store"`
-	Execd       Execd               `json:"execd"`
-	Namespaces  []*Namespace        `json:"namespaces"`
-	Clients     map[string]*Client  `json:"clients"`
-	Runtimes    map[string]*Runtime `json:"runtimes"`
+	GatewayHost string             `json:"gateway_host"`
+	Database    Database           `json:"database"`
+	Secrets     Secrets            `json:"secrets"`
+	ObjectStore ObjectStore        `json:"object_store"`
+	Execd       Execd              `json:"execd"`
+	Namespaces  []*Namespace       `json:"namespaces"`
+	Clients     map[string]*Client `json:"clients"`
+	// RuntimesVersion numbers this file's runtimes and execd. They are not
+	// what runs: control stores them in Postgres when the number is higher
+	// than the stored one, and every replica runs on the newest stored set
+	// (runtimes.Source). Raise it with every change; a rollback is a new
+	// number with the old content.
+	RuntimesVersion int64               `json:"runtimes_version"`
+	Runtimes        map[string]*Runtime `json:"runtimes"`
 
-	dir string
+	dir    string
+	digest string
 }
 
 type Database struct {
@@ -164,22 +171,26 @@ type Runtime struct {
 	// running, for a workload that needs per-sandbox settings to start.
 	Start string `json:"start"`
 	// Container is the workload container; empty means the only one.
-	Container    string      `json:"container"`
-	Namespaces   []string    `json:"namespaces"`
-	Warm         *int        `json:"warm"`
-	Max          int         `json:"max"`
+	Container  string   `json:"container"`
+	Namespaces []string `json:"namespaces"`
+	Warm       *int     `json:"warm"`
+	Max        int      `json:"max"`
 	// MaxUnavailable bounds how many warm pods are being replaced at once
 	// when the pod changes: a number, or a percentage of warm ("25%", the
 	// default), rounded up, at least 1. As upstream's Pool updateStrategy.
 	MaxUnavailable *IntOrPercent `json:"max_unavailable"`
-	StartTimeout Duration    `json:"start_timeout"`
-	WarmMaxAge   Duration    `json:"warm_max_age"`
-	Ports        []string    `json:"ports"`
-	Credential   *Credential `json:"credential"`
-	Expiry       Expiry      `json:"expiry"`
-	PausedTTL    Duration    `json:"paused_ttl"`
-	Snapshot     *Snapshot   `json:"snapshot"`
-	IdlePolicy   *IdlePolicy `json:"idle_policy"`
+	// MaxCreatesPerMinute bounds the warm pods created for the runtime in
+	// any minute, across replicas: a brake should anything make the pool
+	// churn. Default max(warm, 5).
+	MaxCreatesPerMinute *int        `json:"max_creates_per_minute"`
+	StartTimeout        Duration    `json:"start_timeout"`
+	WarmMaxAge          Duration    `json:"warm_max_age"`
+	Ports               []string    `json:"ports"`
+	Credential          *Credential `json:"credential"`
+	Expiry              Expiry      `json:"expiry"`
+	PausedTTL           Duration    `json:"paused_ttl"`
+	Snapshot            *Snapshot   `json:"snapshot"`
+	IdlePolicy          *IdlePolicy `json:"idle_policy"`
 	// ModelEgress declares that this runtime's pods reach the model (LLM)
 	// gateway (their namespace bundle's RUNTIME_EGRESS gives it to them).
 	// The service cannot see NetworkPolicies, so it enforces the one thing
@@ -204,6 +215,18 @@ type Runtime struct {
 	// container.
 	SnapshotMount string `json:"-"`
 	MaxBytes      int64  `json:"-"`
+	// TemplateYAML is the template as written; ExecdSpec the execd of the
+	// runtime set it belongs to.
+	TemplateYAML []byte `json:"-"`
+	ExecdSpec    Execd  `json:"-"`
+}
+
+// CreatesPerMinute is MaxCreatesPerMinute or its default.
+func (r *Runtime) CreatesPerMinute() int {
+	if r.MaxCreatesPerMinute != nil {
+		return *r.MaxCreatesPerMinute
+	}
+	return max(r.WarmCount(), 5)
 }
 
 type Credential struct {
@@ -342,12 +365,11 @@ func (r *Runtime) Entrypoint() []string {
 	return append(append([]string{}, c.Command...), c.Args...)
 }
 
-// Load reads and checks the configuration file and everything it names.
 // checkModelEgress refuses a namespace that holds runtimes with model egress
 // and runtimes without it.
-func (c *Config) checkModelEgress() error {
+func checkModelEgress(runtimes map[string]*Runtime, namespaces []*Namespace) error {
 	with, without := map[string][]string{}, map[string][]string{}
-	for name, r := range c.Runtimes {
+	for name, r := range runtimes {
 		for _, ns := range r.Namespaces {
 			if r.ModelEgress {
 				with[ns] = append(with[ns], name)
@@ -356,7 +378,7 @@ func (c *Config) checkModelEgress() error {
 			}
 		}
 	}
-	for _, n := range c.Namespaces {
+	for _, n := range namespaces {
 		if len(with[n.Name]) > 0 && len(without[n.Name]) > 0 {
 			sort.Strings(with[n.Name])
 			sort.Strings(without[n.Name])
@@ -368,6 +390,7 @@ func (c *Config) checkModelEgress() error {
 	return nil
 }
 
+// Load reads and checks the configuration file and everything it names.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -379,6 +402,9 @@ func Load(path string) (*Config, error) {
 	}
 	c.dir = filepath.Dir(path)
 	if err := c.load(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if c.digest, err = sourceDigest(raw, c.Runtimes); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return &c, nil
@@ -467,22 +493,20 @@ func (c *Config) load() error {
 	if len(c.Runtimes) == 0 {
 		return errors.New("at least one runtime is required")
 	}
-	accounts := map[string]string{}
+	if c.RuntimesVersion < 1 {
+		return errors.New("runtimes_version is required: a whole number from 1, raised with every change to runtimes or execd")
+	}
 	for name, r := range c.Runtimes {
 		r.Name = name
-		if err := c.loadRuntime(r, ns); err != nil {
+		raw, err := os.ReadFile(c.path(r.Template))
+		if err != nil {
+			return fmt.Errorf("runtime %s: template: %w", name, err)
+		}
+		if err := buildRuntime(r, raw, c.Execd, ns); err != nil {
 			return fmt.Errorf("runtime %s: %w", name, err)
 		}
-		// A gateway may trust a mesh identity to mean "a pod of this
-		// runtime", so a named service account is not shared.
-		if r.ServiceAccount != "default" {
-			if other, dup := accounts[r.ServiceAccount]; dup {
-				return fmt.Errorf("runtimes %s and %s share the service account %s", other, name, r.ServiceAccount)
-			}
-			accounts[r.ServiceAccount] = name
-		}
 	}
-	if err := c.checkModelEgress(); err != nil {
+	if err := checkRuntimes(c.Runtimes, c.Namespaces); err != nil {
 		return err
 	}
 	if len(c.Clients) == 0 {
@@ -564,7 +588,34 @@ func contains(xs []string, x string) bool {
 	return false
 }
 
-func (c *Config) loadRuntime(r *Runtime, ns map[string]bool) error {
+// checkRuntimes checks what concerns several runtimes at once.
+func checkRuntimes(runtimes map[string]*Runtime, namespaces []*Namespace) error {
+	if len(runtimes) == 0 {
+		return errors.New("at least one runtime is required")
+	}
+	// A gateway may trust a mesh identity to mean "a pod of this runtime",
+	// so a named service account is not shared.
+	accounts := map[string]string{}
+	names := make([]string, 0, len(runtimes))
+	for name := range runtimes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		r := runtimes[name]
+		if r.ServiceAccount != "default" {
+			if other, dup := accounts[r.ServiceAccount]; dup {
+				return fmt.Errorf("runtimes %s and %s share the service account %s", other, name, r.ServiceAccount)
+			}
+			accounts[r.ServiceAccount] = name
+		}
+	}
+	return checkModelEgress(runtimes, namespaces)
+}
+
+// buildRuntime checks a runtime and fills in what follows from it, from its
+// template's YAML and the execd it runs with; ns is the namespaces it may use.
+func buildRuntime(r *Runtime, raw []byte, ex Execd, ns map[string]bool) error {
 	if strings.Trim(r.Name, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" || len(r.Name) > 40 || r.Name == "" {
 		return errors.New("a runtime name is lowercase letters, digits and dashes, at most 40")
 	}
@@ -582,6 +633,9 @@ func (c *Config) loadRuntime(r *Runtime, ns map[string]bool) error {
 	if r.Max < 0 || r.WarmCount() < 0 || r.WarmCount() > r.Max {
 		return fmt.Errorf("warm (%d) must be between 0 and max (%d)", r.WarmCount(), r.Max)
 	}
+	if r.MaxCreatesPerMinute != nil && *r.MaxCreatesPerMinute < 1 {
+		return errors.New("max_creates_per_minute must be at least 1")
+	}
 	if r.ExpiryDefault() > r.ExpiryMax() {
 		return errors.New("expiry.default exceeds expiry.max")
 	}
@@ -596,8 +650,8 @@ func (c *Config) loadRuntime(r *Runtime, ns map[string]bool) error {
 		if err != nil {
 			return err
 		}
-		if pr.Has(c.Execd.Port) || pr.Has(c.Execd.Port+1) {
-			return fmt.Errorf("port %s covers execd's ports %d and %d", p, c.Execd.Port, c.Execd.Port+1)
+		if pr.Has(ex.Port) || pr.Has(ex.Port+1) {
+			return fmt.Errorf("port %s covers execd's ports %d and %d", p, ex.Port, ex.Port+1)
 		}
 		r.PortSet = append(r.PortSet, pr)
 	}
@@ -612,10 +666,6 @@ func (c *Config) loadRuntime(r *Runtime, ns map[string]bool) error {
 			return errors.New("idle_policy.idle_timeout: at least 1m")
 		}
 	}
-	raw, err := os.ReadFile(c.path(r.Template))
-	if err != nil {
-		return fmt.Errorf("template: %w", err)
-	}
 	var pd corev1.Pod
 	if err := yaml.UnmarshalStrict(raw, &pd); err != nil {
 		return fmt.Errorf("template %s: %w", r.Template, err)
@@ -627,7 +677,8 @@ func (c *Config) loadRuntime(r *Runtime, ns map[string]bool) error {
 	if err := checkTemplate(r); err != nil {
 		return fmt.Errorf("template %s: %w", r.Template, err)
 	}
-	r.Hash = podHash(raw, c.Execd, r)
+	r.TemplateYAML, r.ExecdSpec = raw, ex
+	r.Hash = podHash(raw, ex, r)
 	return nil
 }
 

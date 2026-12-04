@@ -23,6 +23,9 @@ clients:
   oma: {key_file: /etc/sandbox-service-secrets/client-oma, runtimes: [oma]}
   manager: {key_file: /etc/sandbox-service-secrets/client-manager, runtimes: [multica], default_runtime: multica}
   resolver: {key_file: /etc/sandbox-service-secrets/client-resolver, resolver: true, resolve_runtimes: [generic, oma]}
+# Raise with every change to execd or runtimes (deploy/dev/up.sh rolls it out);
+# the service runs on the newest set stored in Postgres, not on this file.
+runtimes_version: 1
 runtimes:
   generic:
     template: generic-pod.yaml

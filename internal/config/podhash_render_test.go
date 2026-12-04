@@ -61,6 +61,7 @@ secrets: {master_key_file: master, payload_key_file: payload}
 object_store: {endpoint: minio:9000, bucket: snaps, access_key_file: ak, secret_key_file: sk}
 execd: `+execd+`
 namespaces: [{name: a}, {name: b}]
+runtimes_version: 1
 clients:
   a: {key_file: key-a, runtimes: [r1]}
 runtimes:
@@ -100,6 +101,7 @@ func TestPodHashFollowsThePod(t *testing.T) {
 		{"warm", execd, renderTemplate, add("warm: 3"), false},
 		{"max", execd, renderTemplate, add("max: 7"), false},
 		{"max_unavailable", execd, renderTemplate, add(`max_unavailable: "50%"`), false},
+		{"max_creates_per_minute", execd, renderTemplate, add("max_creates_per_minute: 9"), false},
 		{"namespaces", execd, renderTemplate, strings.Replace(baseRuntime, "[a]", "[a, b]", 1), false},
 		{"start_timeout", execd, renderTemplate, add("start_timeout: 5m"), false},
 		{"warm_max_age", execd, renderTemplate, add("warm_max_age: 1h"), false},

@@ -23,6 +23,9 @@ type Metrics struct {
 	snapTime   *prometheus.HistogramVec
 	wake       *prometheus.CounterVec
 	requests   *prometheus.CounterVec
+	throttled  *prometheus.CounterVec
+	rtVersion  prometheus.Gauge
+	rtBehind   prometheus.Gauge
 }
 
 var timeBuckets = []float64{0.5, 1, 2, 3, 5, 8, 13, 20, 30, 60, 120, 300}
@@ -50,9 +53,15 @@ func New() *Metrics {
 			Help: "Requests that met a paused sandbox, by outcome (served, rejected, refused)."}, []string{"outcome"}),
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sandbox_gateway_requests_total",
 			Help: "Gateway requests by outcome."}, []string{"outcome"}),
+		throttled: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sandbox_warm_creates_throttled_total",
+			Help: "Rounds in which warm pods were held back by max_creates_per_minute, by runtime."}, []string{"runtime"}),
+		rtVersion: prometheus.NewGauge(prometheus.GaugeOpts{Name: "sandbox_runtime_set_version",
+			Help: "The version of the runtime set this replica runs on."}),
+		rtBehind: prometheus.NewGauge(prometheus.GaugeOpts{Name: "sandbox_runtime_set_behind",
+			Help: "1 when a newer runtime set is stored that this replica cannot run (it leaves warm pools to others)."}),
 	}
 	m.reg.MustRegister(m.sandboxes, m.podCreated, m.podFailed, m.podReady, m.started, m.ops, m.snapBytes, m.snapTime,
-		m.wake, m.requests, prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
+		m.wake, m.requests, m.throttled, m.rtVersion, m.rtBehind, prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
 	return m
 }
 
@@ -86,4 +95,17 @@ func (m *Metrics) Started(runtime string, resume bool, d time.Duration) {
 		kind = "resume"
 	}
 	m.started.WithLabelValues(runtime, kind).Observe(d.Seconds())
+}
+
+func (m *Metrics) WarmThrottled(runtime string) { m.throttled.WithLabelValues(runtime).Inc() }
+
+// RuntimeSet records the version this replica runs on and whether it is
+// behind the newest stored one.
+func (m *Metrics) RuntimeSet(version int64, behind bool) {
+	m.rtVersion.Set(float64(version))
+	if behind {
+		m.rtBehind.Set(1)
+	} else {
+		m.rtBehind.Set(0)
+	}
 }

@@ -206,7 +206,7 @@ func (e *Engine) bind(ctx context.Context, sb *store.Sandbox, p *store.Pod) erro
 	rt := e.runtime(sb.Runtime)
 	bases := []string{e.serviceBase(rt, p.IP)}
 	if rt.InWorkload() {
-		bases = append(bases, e.clientBase(p.IP))
+		bases = append(bases, e.clientBase(rt, p.IP))
 	}
 	for i, base := range bases {
 		first := b
