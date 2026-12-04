@@ -26,6 +26,7 @@ type Metrics struct {
 	throttled  *prometheus.CounterVec
 	rtVersion  prometheus.Gauge
 	rtBehind   prometheus.Gauge
+	guard      prometheus.Gauge
 }
 
 var timeBuckets = []float64{0.5, 1, 2, 3, 5, 8, 13, 20, 30, 60, 120, 300}
@@ -59,9 +60,11 @@ func New() *Metrics {
 			Help: "The version of the runtime set this replica runs on."}),
 		rtBehind: prometheus.NewGauge(prometheus.GaugeOpts{Name: "sandbox_runtime_set_behind",
 			Help: "1 when a newer runtime set is stored that this replica cannot run (it leaves warm pools to others)."}),
+		guard: prometheus.NewGauge(prometheus.GaugeOpts{Name: "sandbox_upgrade_guard_held",
+			Help: "1 while warm pools are held because clients of a version before v0.2.0 may still run (upgrade guard)."}),
 	}
 	m.reg.MustRegister(m.sandboxes, m.podCreated, m.podFailed, m.podReady, m.started, m.ops, m.snapBytes, m.snapTime,
-		m.wake, m.requests, m.throttled, m.rtVersion, m.rtBehind, prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
+		m.wake, m.requests, m.throttled, m.rtVersion, m.rtBehind, m.guard, prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
 	return m
 }
 
@@ -107,5 +110,14 @@ func (m *Metrics) RuntimeSet(version int64, behind bool) {
 		m.rtBehind.Set(1)
 	} else {
 		m.rtBehind.Set(0)
+	}
+}
+
+// UpgradeGuard records whether the upgrade guard holds the warm pools.
+func (m *Metrics) UpgradeGuard(held bool) {
+	if held {
+		m.guard.Set(1)
+	} else {
+		m.guard.Set(0)
 	}
 }

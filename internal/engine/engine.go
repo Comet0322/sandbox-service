@@ -49,9 +49,11 @@ type Engine struct {
 	health *health
 	nudges []chan struct{}
 
-	mu       sync.Mutex
-	inflight map[string]bool
-	sem      chan struct{}
+	mu          sync.Mutex
+	inflight    map[string]bool
+	guard       store.GuardStatus
+	guardLogged time.Time
+	sem         chan struct{}
 }
 
 // New makes the engine. Runtime settings come from rts, never from cfg's

@@ -228,6 +228,7 @@ func freshDB(t *testing.T, admin string) string {
 // replica is one running control replica.
 type replica struct {
 	rts  *runtimes.Source
+	eng  *Engine
 	stop func()
 }
 
@@ -275,7 +276,7 @@ func startReplica(t *testing.T, fc *fakeCluster, cfg *config.Config) *replica {
 		})
 	}
 	t.Cleanup(stop)
-	return &replica{rts: rts, stop: stop}
+	return &replica{rts: rts, eng: e, stop: stop}
 }
 
 func stormSeconds() time.Duration {
@@ -460,5 +461,35 @@ func TestWarmStormBehind(t *testing.T) {
 	}
 	if n := fc.creates.Load(); n != 0 {
 		t.Fatalf("a replica behind created %d warm pods", n)
+	}
+}
+
+// TestWarmStormUpgradeGuard: v0.1.0 rolled straight to this version. While a
+// client of the old version (no application_name) is connected to the
+// database it used, this version leaves the warm pools alone; when it is
+// gone, the pool fills.
+func TestWarmStormUpgradeGuard(t *testing.T) {
+	db := stormDB(t)
+	old, err := pgx.Connect(context.Background(), db) // a v0.1.0 replica
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close(context.Background())
+	fc := newFakeCluster(time.Second, 5*time.Second)
+	cfg := stormConfig(t, db, fakeExecd(t), stormRuntime{version: 1, image: "example/work:1", warm: 3, max: 10})
+	r := startReplica(t, fc, cfg)
+	time.Sleep(stormSeconds() / 2)
+	if n := fc.creates.Load(); n != 0 {
+		t.Fatalf("%d warm pods created beside a v0.1.0 client", n)
+	}
+	if g := r.eng.UpgradeGuard(); !g.Held || len(g.Others) != 1 {
+		t.Fatalf("guard %+v", g)
+	}
+	_ = old.Close(context.Background())
+	waitFor(t, stormSeconds(), "the pool did not fill after the v0.1.0 client left", func() bool {
+		return readyRows(t, db, cfg.Runtimes["r1"].Hash) == 3
+	})
+	if g := r.eng.UpgradeGuard(); g.Held {
+		t.Fatalf("still held: %+v", g)
 	}
 }

@@ -152,7 +152,8 @@ func run(cfgPath, role, apiAddr, gwAddr, adminAddr string, log *slog.Logger) err
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"runtimes": rts.Status(), "namespaces": eng.Health(), "pods": pods})
+			_ = json.NewEncoder(w).Encode(map[string]any{"runtimes": rts.Status(), "upgradeGuard": eng.UpgradeGuard(),
+				"namespaces": eng.Health(), "pods": pods})
 		})
 	}
 	if gw {

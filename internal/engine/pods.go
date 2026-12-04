@@ -276,6 +276,9 @@ func (e *Engine) topUpWarm(ctx context.Context) error {
 	if set == nil || e.rts.Behind() != "" {
 		return nil
 	}
+	if held, err := e.checkUpgradeGuard(ctx); err != nil || held {
+		return err
+	}
 	// Act only on the newest stored set, checked again under each lock: a
 	// replica that has not polled a new set yet (up to runtimes.PollEvery)
 	// would otherwise act on the previous one for a round (refill with old
@@ -536,4 +539,47 @@ func inFlight(state string) bool {
 		}
 	}
 	return false
+}
+
+// checkUpgradeGuard reports whether the upgrade guard holds the warm pools:
+// the database came from before v0.2.0 and a client other than this
+// version (a v0.1.0 replica, most likely) is still connected as the
+// service's user. v0.1.0 runs on its own config.yaml and would fight this
+// version over every warm pod (ADR 0004), so this version leaves the pools
+// to it until it is gone.
+func (e *Engine) checkUpgradeGuard(ctx context.Context) (bool, error) {
+	g, err := e.st.UpgradeGuard(ctx)
+	if err != nil {
+		return false, err
+	}
+	e.mu.Lock()
+	was := e.guard.Held
+	e.guard = g
+	logNow := g.Held && time.Since(e.guardLogged) > 30*time.Second
+	if logNow {
+		e.guardLogged = time.Now()
+	}
+	e.mu.Unlock()
+	e.m.UpgradeGuard(g.Held)
+	if logNow {
+		others := make([]string, 0, len(g.Others))
+		for _, o := range g.Others {
+			others = append(others, fmt.Sprintf("%s (application_name %q, since %s)", o.Client, o.ApplicationName, o.Since.UTC().Format(time.RFC3339)))
+		}
+		e.log.Error("warm pools held: this database was used by a version before v0.2.0, and other clients are still "+
+			"connected as the service's database user; a v0.1.0 replica beside this version would fight it over every warm pod. "+
+			"Warm pools resume when they disconnect. Upgrade from v0.1.0 with the Recreate strategy (docs/DEPLOYMENT.md)",
+			"reason", g.Reason, "since", g.Since, "others", strings.Join(others, "; "))
+	}
+	if was && !g.Held {
+		e.log.Info("warm pools resumed: no client of an older version is connected", "audit", true)
+	}
+	return g.Held, nil
+}
+
+// UpgradeGuard is the upgrade guard as this replica last saw it.
+func (e *Engine) UpgradeGuard() store.GuardStatus {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.guard
 }

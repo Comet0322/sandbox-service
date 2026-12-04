@@ -65,12 +65,23 @@ var ErrNotFound = errors.New("not found")
 
 type Store struct{ db *pgxpool.Pool }
 
+// ApplicationName is the application_name of every connection the service
+// makes (from v0.3.0), whatever the database URL says: UpgradeGuard tells
+// replicas of this service from older ones and other clients by it.
+const ApplicationName = "sandbox-service"
+
 // Open connects and applies the migrations.
 func Open(ctx context.Context, url string) (*Store, error) {
+	return open(ctx, url, -1)
+}
+
+// open migrates up to version, or all the way with -1 (tests stop early).
+func open(ctx context.Context, url string, version int64) (*Store, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("database url: %w", err)
 	}
+	cfg.ConnConfig.RuntimeParams["application_name"] = ApplicationName
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -81,20 +92,25 @@ func Open(ctx context.Context, url string) (*Store, error) {
 	}
 	sqldb := stdlib.OpenDBFromPool(db)
 	defer sqldb.Close()
-	if err := migrate(ctx, sqldb); err != nil {
+	if err := migrate(ctx, sqldb, version); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return &Store{db: db}, nil
 }
 
-func migrate(ctx context.Context, db *sql.DB) error {
+func migrate(ctx context.Context, db *sql.DB, version int64) error {
 	p, err := goose.NewProvider(goose.DialectPostgres, db, mustSub(migrations, "migrations"),
 		goose.WithSessionLocker(newLocker()))
 	if err != nil {
 		return err
 	}
-	if _, err := p.Up(ctx); err != nil {
+	if version >= 0 {
+		_, err = p.UpTo(ctx, version)
+	} else {
+		_, err = p.Up(ctx)
+	}
+	if err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 	return nil
@@ -979,4 +995,65 @@ func (s *Store) NewestRuntimeSetVersion(ctx context.Context) (int64, error) {
 	var v int64
 	err := s.db.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM runtime_sets`).Scan(&v)
 	return v, err
+}
+
+// ---- upgrade guard ----------------------------------------------------------
+
+// Session is another client connected as the service's database user.
+type Session struct {
+	ApplicationName string    `json:"applicationName"`
+	Client          string    `json:"client"`
+	Since           time.Time `json:"since"`
+}
+
+// GuardStatus is the upgrade guard: while Held, warm pools are left alone.
+type GuardStatus struct {
+	Held   bool      `json:"held"`
+	Reason string    `json:"reason,omitempty"`
+	Since  time.Time `json:"since,omitzero"`
+	// Others are the sessions it waits for: connected as this database user
+	// to this database with another application_name than ApplicationName
+	// (v0.1.0 and v0.2.0 set none).
+	Others []Session `json:"others,omitempty"`
+}
+
+// UpgradeGuard reports the upgrade guard (migration 0004), and clears it
+// for every replica once no other client is connected as the service's
+// database user: then no replica of v0.1.0 is left.
+func (s *Store) UpgradeGuard(ctx context.Context) (GuardStatus, error) {
+	var g GuardStatus
+	err := s.db.QueryRow(ctx, `SELECT reason, since FROM upgrade_guard WHERE id = 1`).Scan(&g.Reason, &g.Since)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return GuardStatus{}, nil
+	}
+	if err != nil {
+		return g, err
+	}
+	rows, err := s.db.Query(ctx, `SELECT coalesce(application_name, ''), coalesce(host(client_addr), 'local'), backend_start
+		FROM pg_stat_activity
+		WHERE datname = current_database() AND usename = current_user AND pid <> pg_backend_pid()
+			AND backend_type = 'client backend' AND coalesce(application_name, '') <> $1
+		ORDER BY backend_start`, ApplicationName)
+	if err != nil {
+		return g, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var o Session
+		if err := rows.Scan(&o.ApplicationName, &o.Client, &o.Since); err != nil {
+			return g, err
+		}
+		g.Others = append(g.Others, o)
+	}
+	if err := rows.Err(); err != nil {
+		return g, err
+	}
+	if len(g.Others) > 0 {
+		g.Held = true
+		return g, nil
+	}
+	if _, err := s.db.Exec(ctx, `DELETE FROM upgrade_guard WHERE id = 1`); err != nil {
+		return g, err
+	}
+	return GuardStatus{}, nil
 }
