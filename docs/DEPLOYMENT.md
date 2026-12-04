@@ -157,8 +157,19 @@ SANDBOX_PROVIDER=opensandbox
 OPENSANDBOX_DOMAIN=sandbox-service.sandbox-system.svc.cluster.local:8080
 OPENSANDBOX_API_KEY=<client-oma>
 OPENSANDBOX_RUNTIME=kubernetes
+OPENSANDBOX_PAUSE_KEEPS=workspace
 SANDBOX_IMAGE=<the image in oma-pod.yaml>
 ```
+
+`OPENSANDBOX_PAUSE_KEEPS=workspace` tells OMA that a pause here keeps only the
+runtime's snapshot volume (`/workspace` for `oma`) and deletes the pod. A
+sandbox it resumes has lost everything else, OMA's generation marker in
+`/tmp` included, and OMA keeps it as the same sandbox instead of discarding
+it. Without the setting OMA expects the whole filesystem back and replaces a
+resumed sandbox. OMA builds with idle exit also take
+`OPENMA_WORK_IDLE_EXIT_MS` (unset: off; empty: 5 minutes). A Session idle that
+long ends its runner, and its sandbox is paused here, which frees the pod; the
+next message resumes it.
 
 OMA must reach the gateway at `gateway_host` (the endpoints point there) on
 port 8081, including the stdio relay ports.
