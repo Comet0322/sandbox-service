@@ -11,9 +11,16 @@ As a non-root user, from the repository root:
 ```bash
 test -z "$(gofmt -l .)"
 go vet ./... && go vet -tags e2e ./test/...
-go test -race ./...
+docker run -d --name ss-release-pg -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:55440:5432 postgres:16
+SANDBOX_TEST_POSTGRES='postgres://postgres@127.0.0.1:55440/postgres?sslmode=disable' go test -race -v ./... >/tmp/test.txt
+grep -c 'SANDBOX_TEST_POSTGRES not set' /tmp/test.txt    # 0: the database tests ran
+docker rm -f ss-release-pg
 test/sdk/fake.sh
 ```
+
+The tests that need Postgres (`internal/engine` `TestWarmStorm*`,
+`internal/runtimes`) skip without `SANDBOX_TEST_POSTGRES`; CI runs them
+against a service container and fails if they skipped.
 
 `go test ./internal/api` validates every response body against
 OpenSandbox's lifecycle spec (`api/opensandbox`); `test/sdk/fake.sh` has
@@ -35,6 +42,9 @@ deploy/dev/down.sh
 ```
 
 A change to the pod, execd, the egress or the deployment needs both runs.
+A change to warm pools, runtime settings or the rollout also needs the
+skill's `features/warm-pool-and-rollout.md` (a rolling update with changed
+settings, watched).
 A change the e2e does not exercise (a rollout, a migration on existing
 data) needs its own kind run, recorded as evidence.
 

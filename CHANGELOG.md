@@ -24,6 +24,83 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+## [v0.2.0] - 2026-12-04
+
+Warm pools no longer storm when control replicas of two configurations run
+together (ADR 0005: A+D+F). **Deploy this version with `Recreate`** (the
+default in `deploy/service`): the version it replaces does not have the
+fix. Once every control replica runs v0.2.0, control may use a rolling
+update for later rollouts and config changes (docs/DEPLOYMENT.md "4.
+Deploy").
+
+### Added
+
+- Runtime settings live in Postgres, as the one source every replica runs
+  on (`runtime_sets`). `config.yaml` gets `runtimes_version` (required):
+  control stores its runtimes and execd at start when the number is higher
+  than the stored one; all replicas, old ones during a rollout too, run the
+  newest stored set within 5 seconds. The same number with other content
+  stops the replica. A rollback is the old content at a new number.
+- A runtime set carries a format number: unknown fields within a format
+  are ignored; a newer format leaves a replica on the set it runs and out
+  of the warm pools, reported in its log, `GET :9090/v1/admin/runtimes`
+  (also in the inventory's `runtimes`) and `sandbox_runtime_set_behind`.
+  `sandbox_runtime_set_version` is the version a replica runs.
+- `max_unavailable` (runtime): warm pods replaced at once when the pod
+  changes; default 25% of `warm`, at least 1.
+- `max_creates_per_minute` (runtime): warm pods created per minute across
+  replicas, default `max(warm, 5)`; when it holds pods back the log says
+  `warm pods held back` and `sandbox_warm_creates_throttled_total` counts.
+- `CONTROL_ROLLING=1 deploy/dev/up.sh` deploys the kind environment with
+  control on a rolling update.
+- Tests with Postgres (`SANDBOX_TEST_POSTGRES`; CI runs a postgres:16
+  service container): rollouts with old and new replicas together, a
+  template change, a rollback, the per-minute bound, a newer format, and
+  the version rules.
+
+### Changed
+
+- The pod hash covers only what goes into the pod (template, execd, start,
+  workload container, credential, snapshot volume and size). A change to
+  `warm`, `max`, ports, lifetimes or what a snapshot keeps keeps the warm
+  pods. **The first start of v0.2.0 replaces every warm pod once**, in
+  batches of `max_unavailable`.
+- A template change replaces warm pods in batches, oldest first, not all at
+  once.
+- Warm pods of a runtime that the stored set no longer has are deleted
+  (they were left behind).
+- A gateway replica waits up to 2 minutes at start for a stored runtime set.
+
+### Fixed
+
+- Warm pool storm during a rolling update with changed runtime settings:
+  105 to 231 pods created in 60 s for `max: 10` (ADR 0004,
+  docs/evidence/warm-pool-storm-repro.md). Causes removed: the hash covered
+  every setting; warm top-up did not count pods being deleted; a pod
+  deleted by another replica counted as a start failure and tripped the
+  namespace's breaker; two sets of settings acted at once.
+
+### Pins
+
+- `OPENSANDBOX_COMMIT`: `2a87a12db283083b8a07a405c6f8ce3315f504de`
+  (unchanged).
+- Go: `go 1.26.10`, toolchain `go1.27.4` (unchanged).
+
+### Deploying
+
+- Migration: **0003** (`runtime_sets`, `warm_creations`), applied at start.
+  v0.1.0 still opens a database migrated to 0003 (it ignores the new
+  tables), so rolling the image back works; use `Recreate` for that too.
+- Config: add `runtimes_version: 1` to `config.yaml` (required).
+- Rollout: **Recreate for this upgrade**; afterwards a rolling update may
+  be used.
+
+### Compatibility
+
+- API unchanged from v0.1.0: OpenSandbox lifecycle spec 0.1.0, Python SDK
+  `opensandbox==1.3.0`, Go SDK v1.3.0 (`test/sdk`), OMA `b51ca89`
+  (`test/oma`).
+
 ## [v0.1.0] - 2026-12-04
 
 The first versioned release: the sandbox service v1 as it runs today, with
@@ -107,5 +184,6 @@ its decisions recorded and execd on the latest security fork.
   call (`test/sdk`).
 - OMA's OpenSandbox adapter at OMA `b51ca89` (`test/oma`).
 
-[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.2.0...HEAD
+[v0.2.0]: https://github.com/Comet0322/sandbox-service/compare/v0.1.0...v0.2.0
 [v0.1.0]: https://github.com/Comet0322/sandbox-service/releases/tag/v0.1.0

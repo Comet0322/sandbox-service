@@ -5,6 +5,10 @@
 #
 #   deploy/dev/up.sh
 #
+# CONTROL_ROLLING=1 deploys control with a rolling update instead of
+# Recreate: only once every control replica runs v0.2.0 or later
+# (docs/DEPLOYMENT.md "4. Deploy").
+#
 # KIND names the kind binary (or a stand-in that can "load docker-image");
 # KIND_CLUSTER the cluster (default sandbox-dev). MINIO_BINARY, when set, is
 # a prebuilt minio server copied into the image instead of building it.
@@ -99,7 +103,14 @@ kubectl -n $svc create secret generic sandbox-service-secrets --dry-run=client -
 	--from-file=client-manager="$state/client-manager" --from-file=client-resolver="$state/client-resolver" | kubectl apply -f - >/dev/null
 
 echo "== deploy"
-kubectl apply -k "$here" >/dev/null
+if [ "${CONTROL_ROLLING:-}" = 1 ]; then
+	rendered=$(kubectl kustomize "$here")
+	# The only Recreate in the environment is control's strategy.
+	[ "$(grep -c '^    type: Recreate$' <<<"$rendered")" = 1 ] || { echo "control's strategy not found" >&2; exit 1; }
+	sed 's/^    type: Recreate$/    type: RollingUpdate/' <<<"$rendered" | kubectl apply -f - >/dev/null
+else
+	kubectl apply -k "$here" >/dev/null
+fi
 kubectl -n $svc rollout status statefulset/postgres --timeout=180s >/dev/null
 kubectl -n $svc rollout status deployment/minio --timeout=180s >/dev/null
 kubectl -n $svc rollout restart deployment/sandbox-service deployment/sandbox-gateway >/dev/null

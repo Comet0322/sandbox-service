@@ -1,7 +1,8 @@
 # Warm pool: single source of runtime settings (ADR 0005, A+D+F)
 
-Status: A, D and the batched replacement implemented on
-`feat/warm-pool-single-source`; F waits on the open questions at the end.
+Status: done in v0.2.0 (A, D, batched replacement, F). The open questions
+at the end were answered by the user on 2026-12-04; the answers are in
+ADR 0005 and below.
 
 ## What the change touches
 
@@ -93,7 +94,23 @@ and informers set up at start). The warm pool's single reconciler is the
 existing per-runtime advisory lock (`WithRuntimeLock`): once every replica
 runs the same set, it is enough.
 
-### Open questions (for the user)
+### Answers (2026-12-04)
+
+1. (b): a format number; unknown fields ignored within it; a newer format
+   is handled as (a).
+2. `runtimes_version: N`, raised by hand; the same N with other content
+   refuses to start.
+3. Runtimes (templates inline) and execd only.
+4. Poll every 5 seconds.
+5. Rollback only through the YAML (old content, higher N); documented.
+6. Yes: `max_creates_per_minute`, default `max(warm, 5)`, with a metric
+   and a log line.
+
+Found in kind afterwards: a replica that had not polled the new set yet
+acted on the old one for a round. topUpWarm now checks the newest stored
+version before acting and under each lock.
+
+### Open questions (as asked)
 
 1. **What an older binary does with a set it cannot fully read** (fields it
    does not know):

@@ -131,8 +131,9 @@ start (log line `namespace unhealthy`) and skipped; the others keep working.
 
 Copy `deploy/examples/` into your deployment repository:
 
-- `config.yaml`: namespaces in placement order, clients, runtimes. Every
-  `PLACEHOLDER` needs a value.
+- `config.yaml`: namespaces in placement order, clients, runtimes, and
+  `runtimes_version` (see [Changing runtimes](#changing-runtimes-and-rolling-out)).
+  Every `PLACEHOLDER` needs a value.
 - one pod template per runtime (`multica-pod.yaml`, `oma-pod.yaml`): the
   workload only. The service adds labels, owner, execd and its volumes. It
   refuses a template with `hostPath`, `privileged`, added capabilities, host
@@ -164,14 +165,29 @@ kubectl apply -k path/to/your/overlay
 kubectl -n sandbox-system rollout status deployment/sandbox-service deployment/sandbox-gateway
 ```
 
-The control Deployment (`sandbox-service`) uses the `Recreate` strategy:
-during a rolling update the old and the new control replicas run together,
-and with different runtime settings they delete and refill each other's
-warm pods without bound ([ADR 0004](adr/0004-recreate-control-until-the-warm-pool-is-fixed.md)).
-A rollout therefore leaves the API without control for 10 to 40 seconds:
-creates, pauses and resumes fail or wait meanwhile; the gateway (its own
-Deployment) keeps forwarding to running sandboxes. Keep `Recreate` in your
-overlay until the CHANGELOG says a version may roll.
+The control Deployment (`sandbox-service`) ships with the `Recreate`
+strategy. Deploy **v0.2.0 over v0.1.0 (or earlier) with `Recreate`**: the
+old version reads runtimes from its own file and would fight the new one
+over the warm pools ([ADR 0004](adr/0004-recreate-control-until-the-warm-pool-is-fixed.md)).
+A `Recreate` rollout leaves the API without control for 10 to 40 seconds;
+the gateway keeps forwarding.
+
+Once every control replica runs v0.2.0 or later, control may use a rolling
+update for later versions and config changes, since every replica follows
+the runtime set stored in Postgres
+([ADR 0005](adr/0005-warm-pool-runtime-settings-in-postgres.md)). In your
+overlay:
+
+```yaml
+patches:
+  - target: {kind: Deployment, name: sandbox-service}
+    patch: |-
+      - op: replace
+        path: /spec/strategy
+        value: {type: RollingUpdate, rollingUpdate: {maxSurge: 1, maxUnavailable: 0}}
+```
+
+Go back to `Recreate` before rolling back to v0.1.0.
 
 Check:
 
@@ -297,7 +313,9 @@ CHANGELOG). Where it differs:
 | `execd` | `sidecar` (default): clients' commands run in execd's container. `workload`: execd is copied into the workload container and becomes its init process, running the workload's `command` as its entrypoint, so clients' commands run in the workload's image (OMA). The template must give the container's `command`. |
 | `start` | With `execd: workload`, `on_bind` starts the workload's command only when a sandbox takes the pod, with the create's `env`: a warm pod waits with its image pulled and execd up, but without the workload running (Multica: the daemon's token comes with the create). A liveness probe in the template must pass before the workload starts. |
 | `namespaces` | Where its pods go, in order. |
-| `warm`, `max` | Ready pods kept for creates; most pods at once, warm ones included. |
+| `warm`, `max` | Ready pods kept for creates; most pods at once, warm ones included. Warm top-up counts pods still being deleted. |
+| `max_unavailable` | When the pod changes, how many warm pods are replaced at once (starting or being deleted): a count or a percentage of `warm`; default `25%`, at least 1. |
+| `max_creates_per_minute` | Most warm pods created for the runtime in any minute, across replicas; default `max(warm, 5)`. When it holds pods back the log says `warm pods held back` and `sandbox_warm_creates_throttled_total` counts it. |
 | `start_timeout` | A pod not ready by then is deleted and another tried. |
 | `ports` | Ports (or ranges) the gateway forwards besides execd's 44772. |
 | `credential` | An env var a container gets: a per-pod value the client reads from the sandbox's `extensions.credential`. |
@@ -306,7 +324,50 @@ CHANGELOG). Where it differs:
 | `snapshot` | What a pause or snapshot keeps: `include` and `exclude` are paths relative to the `volume` (an emptyDir mounted in the workload container); `.` means every top-level entry; `**/x` excludes `x` at any depth. `max_size` bounds the archive; `retain` is how long a client snapshot lives. |
 | `idle_policy` | Default auto-pause for creates that send none. |
 
-Changing a runtime replaces its warm pods; running sandboxes keep theirs.
+A change to what goes into the pod (the template, `execd`, `start`, the
+workload container, the credential, the snapshot volume or `max_size`)
+replaces the runtime's warm pods, `max_unavailable` at a time; other
+settings (`warm`, `max`, ports, lifetimes, what a snapshot keeps) keep
+them. Running sandboxes keep their pods. The first start of v0.2.0
+replaces every warm pod once (the pod hash changed).
+
+## Changing runtimes and rolling out
+
+The `runtimes` and `execd` sections of `config.yaml` are a proposal, not
+what runs. What runs is the newest **runtime set** stored in Postgres:
+
+1. Edit `runtimes` or `execd` and raise `runtimes_version` by one.
+2. Roll out (`kubectl apply -k`). The first new control replica stores the
+   set (log line `runtime set stored`), and within 5 seconds every replica,
+   the old ones too, runs on it (`runtime set in use`). Warm pools move
+   once.
+3. Check: `curl :9090/v1/admin/runtimes` on any replica shows
+   `{"version": N, "newest": N}` and no `behind`;
+   `sandbox_runtime_set_version` is N everywhere.
+
+Rules:
+
+- **Same number, other content**: a replica whose file has a stored
+  version with different content refuses to start, with
+  `runtimes_version is already stored with other content`; old replicas
+  keep running. Raise the number.
+- **Lower number**: a file older than the stored set stores nothing and
+  runs the stored set (normal for old replicas during a rollout).
+- **Rollback**: put the old content back and raise the number again. A
+  version is never reused or lowered; there is no other rollback tool.
+- **Invalid settings** stop the replica at start, as before, and are never
+  stored. A stored set that does not apply to a replica (a namespace that
+  replica does not have) is not run there: that replica keeps its set and
+  reports `behind`.
+- **Newer format**: a set written by a newer build in a format this build
+  cannot read is not run; replicas of this build keep the newest set they
+  can read, stay out of the warm pools and report `behind`
+  (`sandbox_runtime_set_behind` 1). Finish the rollout.
+- Namespaces, clients, keys, the database, the object store and the gateway
+  host are read from each replica's own file, as before.
+- A gateway replica waits up to 2 minutes at start for a stored set; start
+  control first on a new install (`kubectl apply` starts both; control
+  stores the set within seconds).
 
 ## Istio
 

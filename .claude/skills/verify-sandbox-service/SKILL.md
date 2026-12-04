@@ -72,7 +72,9 @@ after any failed drive.
 - **API**: `$V/api.sh <client> <METHOD> <path> [json]`, clients `e2e`,
   `e2e-other`, `oma`, `manager`, `resolver` (deploy/dev/config.yaml). The
   body goes to stdout, `HTTP <code>` to stderr.
-- **Admin**: `$V/admin.sh /v1/admin/inventory`, `$V/admin.sh /metrics`.
+- **Admin**: `$V/admin.sh /v1/admin/inventory`, `$V/admin.sh /metrics`,
+  `$V/admin.sh /v1/admin/runtimes` (the runtime set a replica runs, and
+  `behind` if it cannot run the newest).
 - **Pods over time**: `$V/watch-pods.sh <seconds>` (counts per runtime,
   terminating included, peak and distinct pods).
 - **The suites**:
@@ -98,7 +100,7 @@ Which checks a change needs:
 | engine, store, gateway | e2e |
 | pod rendering, execd, templates, `Dockerfile.execd` | e2e and OMA |
 | egress, `render.sh`, namespaces | e2e (`TestResolve` checks egress) and the policies (features/resolve-and-egress.md) |
-| warm pools, runtime settings, rollout, `deploy/service` | features/warm-pool-and-rollout.md, then e2e |
+| warm pools, runtime settings, rollout, `deploy/service` | features/warm-pool-and-rollout.md (a `CONTROL_ROLLING=1` rollout with changed warm and template, watched), then e2e |
 | a release | everything, the SDK contract included (docs/RELEASE.md) |
 
 ## Evidence

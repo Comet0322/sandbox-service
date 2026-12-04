@@ -15,6 +15,7 @@ Its first callers live elsewhere: the sandbox manager (`../sandbox-manager`, Mul
 - The service knows no caller. No Multica, task, issue, session or OMA concept appears in its code, API or configuration; caller-specific knowledge (which paths to snapshot, which env var carries a credential) lives in the operator's runtime YAML.
 - The API follows OpenSandbox's lifecycle spec (0.1.0) for what v1 implements; the spec's API section and DEPLOYMENT.md "API compatibility" list what differs. Do not add an endpoint OpenSandbox has under another shape. Response bodies are typed structs, `extensions` a `map[string]string`; a new response goes into `internal/api/schema_test.go`.
 - execd is OpenSandbox's, built from the security fork (`Comet0322/OpenSandbox`, `security/main-<upstream sha>`) at a pinned commit in `Dockerfile.execd`. The fork carries only fixes for the company's scanners (its `SECURITY-FORK.md`); any other change we need goes upstream or around execd, never into the fork.
+- Runtime settings (and execd) come from `internal/runtimes`, the runtime set stored in Postgres; never read `config.Config.Runtimes` outside `internal/config` and the publish at start (ADR 0005). A new `Runtime` field must be classified in `internal/config/podhash_test.go`.
 - No caller metadata on pods: anyone who reads pods in a shared namespace would see it.
 - No token, credential or presigned URL in logs, audit lines or errors.
 

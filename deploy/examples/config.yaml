@@ -28,7 +28,7 @@ object_store:
   presign_ttl: 10m
 
 execd:
-  image: registry.example.internal/sandbox-execd:v0.1.0 # PLACEHOLDER: built from Dockerfile.execd
+  image: registry.example.internal/sandbox-execd:v0.2.0 # PLACEHOLDER: built from Dockerfile.execd
   image_pull_policy: IfNotPresent
 
 # Placement order: fill the first, then the next. Each needs the bundle from

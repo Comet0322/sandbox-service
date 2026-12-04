@@ -8,6 +8,10 @@ _Avoid_: pod, container, workspace (as a synonym)
 An operator-defined kind of sandbox, in YAML: pod template, namespaces, warm pool, ports, snapshot paths, credential, defaults. Clients choose one by name and cannot change its pod.
 _Avoid_: template (the template is one part of a runtime), profile
 
+**Runtime set**:
+One version of all runtimes and the execd they run with, stored in Postgres (`runtimes_version` in `config.yaml` numbers it). Every replica runs the newest stored set it can read, not its own file.
+_Avoid_: config version (the file has more than the runtime set)
+
 **Incarnation**:
 One pod of a sandbox. Every resume makes a new one; its generation counts from 1.
 
