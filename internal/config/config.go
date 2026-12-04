@@ -168,6 +168,10 @@ type Runtime struct {
 	Namespaces   []string    `json:"namespaces"`
 	Warm         *int        `json:"warm"`
 	Max          int         `json:"max"`
+	// MaxUnavailable bounds how many warm pods are being replaced at once
+	// when the pod changes: a number, or a percentage of warm ("25%", the
+	// default), rounded up, at least 1. As upstream's Pool updateStrategy.
+	MaxUnavailable *IntOrPercent `json:"max_unavailable"`
 	StartTimeout Duration    `json:"start_timeout"`
 	WarmMaxAge   Duration    `json:"warm_max_age"`
 	Ports        []string    `json:"ports"`
@@ -224,6 +228,58 @@ type IdlePolicy struct {
 	IdleTimeout  Duration `json:"idle_timeout"`
 	OnIdle       string   `json:"on_idle"`
 	WakeOnAccess *bool    `json:"wake_on_access"`
+}
+
+// IntOrPercent is a count (3) or a percentage ("25%") of another count.
+type IntOrPercent struct {
+	N       int
+	Percent bool
+}
+
+func (v *IntOrPercent) UnmarshalJSON(b []byte) error {
+	var n int
+	if err := json.Unmarshal(b, &n); err == nil {
+		if n < 0 {
+			return fmt.Errorf("%d is negative", n)
+		}
+		*v = IntOrPercent{N: n}
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return errors.New("a count (3) or a percentage (\"25%\")")
+	}
+	p, ok := strings.CutSuffix(s, "%")
+	n, err := strconv.Atoi(p)
+	if !ok || err != nil || n < 0 || n > 100 {
+		return fmt.Errorf("%q: a count (3) or a percentage (\"25%%\")", s)
+	}
+	*v = IntOrPercent{N: n, Percent: true}
+	return nil
+}
+
+func (v IntOrPercent) MarshalJSON() ([]byte, error) {
+	if v.Percent {
+		return json.Marshal(strconv.Itoa(v.N) + "%")
+	}
+	return json.Marshal(v.N)
+}
+
+// DefaultMaxUnavailable is upstream OpenSandbox's.
+var DefaultMaxUnavailable = IntOrPercent{N: 25, Percent: true}
+
+// MaxUnavailableCount is how many warm pods may be unavailable (being
+// replaced or starting) at once: at least 1.
+func (r *Runtime) MaxUnavailableCount() int {
+	v := DefaultMaxUnavailable
+	if r.MaxUnavailable != nil {
+		v = *r.MaxUnavailable
+	}
+	n := v.N
+	if v.Percent {
+		n = (v.N*r.WarmCount() + 99) / 100
+	}
+	return max(n, 1)
 }
 
 // PortRange is one port or an inclusive range.
@@ -571,15 +627,35 @@ func (c *Config) loadRuntime(r *Runtime, ns map[string]bool) error {
 	if err := checkTemplate(r); err != nil {
 		return fmt.Errorf("template %s: %w", r.Template, err)
 	}
-	h := sha256.New()
-	h.Write(raw)
-	h.Write([]byte{0})
-	h.Write([]byte(c.Execd.Image))
-	// Every setting that shapes the pod: a change replaces the warm pods.
-	b, _ := json.Marshal(r)
-	h.Write(b)
-	r.Hash = hex.EncodeToString(h.Sum(nil))[:16]
+	r.Hash = podHash(raw, c.Execd, r)
 	return nil
+}
+
+// podShape is every setting kube.Render puts into a runtime's pods, and
+// nothing else: its hash says whether a warm pod is the one the runtime
+// makes now. A change to the pool (warm, max), lifetimes, ports or what a
+// snapshot keeps leaves the warm pods alone. TestRuntimeFieldsClassified
+// makes every Runtime field say whether it belongs here.
+type podShape struct {
+	Template     []byte
+	Execd        Execd
+	ExecdMode    string
+	Start        string
+	Container    string
+	Credential   *Credential
+	SnapshotVol  string
+	SnapshotSize string
+}
+
+func podHash(template []byte, ex Execd, r *Runtime) string {
+	ps := podShape{Template: template, Execd: ex, ExecdMode: r.Execd, Start: r.Start, Container: r.Container,
+		Credential: r.Credential}
+	if r.Snapshot != nil {
+		ps.SnapshotVol, ps.SnapshotSize = r.Snapshot.Volume, strconv.FormatInt(r.MaxBytes, 10)
+	}
+	b, _ := json.Marshal(ps)
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])[:16]
 }
 
 func parsePortRange(s string) (PortRange, error) {
