@@ -37,7 +37,7 @@ after bumping the commit.
 The Multica namespaces (the example's `team-a-sandboxes`, `team-b-sandboxes`):
 
 ```bash
-OBJECT_STORE_CIDR=10.20.30.40/32 OBJECT_STORE_PORT=9000 \
+OBJECT_STORE_CIDR=10.20.30.40/32 OBJECT_STORE_PORT=9000 INSTANCE=prod \
 RUNTIME_EGRESS="multica-clean=deploy/examples/egress-multica.yaml multica-pool=deploy/examples/egress-multica.yaml" \
   deploy/namespace/render.sh team-a-sandboxes sandbox-system | kubectl apply -f -
 ```
@@ -45,7 +45,7 @@ RUNTIME_EGRESS="multica-clean=deploy/examples/egress-multica.yaml multica-pool=d
 OMA's namespace (`team-b-oma-sandboxes`), with no model egress:
 
 ```bash
-OBJECT_STORE_CIDR=10.20.30.40/32 OBJECT_STORE_PORT=9000 \
+OBJECT_STORE_CIDR=10.20.30.40/32 OBJECT_STORE_PORT=9000 INSTANCE=prod \
 RUNTIME_EGRESS="oma=deploy/examples/egress-oma.yaml" \
 SANDBOX_SERVICE_ACCOUNTS=oma-sandbox \
   deploy/namespace/render.sh team-b-oma-sandboxes sandbox-system | kubectl apply -f -
@@ -62,6 +62,8 @@ of `RUNTIME_EGRESS` adds a NetworkPolicy that gives that runtime's pods, and
 only those (selected by their `sandbox-service/runtime` label), the egress
 rules in the file: for Multica pods the sandbox manager, the git MCP and the
 model gateway; for OMA pods the OMA control plane and the git gateway.
+`INSTANCE` (the config's `instance`) narrows those policies to this
+deployment's pods; set it whenever another deployment shares the namespace.
 `EXTRA_EGRESS_FILE` still exists for egress every sandbox pod in the
 namespace may have; never put the model gateway in it. Use
 `OBJECT_STORE_NAMESPACE` instead of the CIDR when the object store runs in
@@ -76,11 +78,15 @@ it likes. Both of these are required, not optional:
 
 1. **OMA sandboxes cannot reach the model gateway.** Give the `oma` runtime
    namespaces of its own, rendered with `egress-oma.yaml` and nothing that
-   opens the gateway. Mark every runtime whose pods call the gateway with
-   `model_egress: true` in `config.yaml`: the service refuses to start when a
-   namespace holds runtimes with `model_egress` and without it, so a
-   namespace-wide rule (or a mistake in one) cannot open the gateway to OMA
-   pods.
+   opens the gateway: no `EXTRA_EGRESS_FILE` that does, no other runtime's
+   egress file. Mark every runtime whose pods call the gateway with
+   `model_egress: true` in `config.yaml`. The service refuses to start when a
+   namespace holds runtimes with `model_egress` and without it, which keeps
+   OMA out of the namespaces the Multica runtimes are rendered for. It
+   cannot see the rendered NetworkPolicies: a namespace rendered with the
+   gateway for a runtime not marked `model_egress`, or OMA's namespace
+   rendered with the wrong file, is not caught. Check the rendered bundle
+   (`kubectl get networkpolicy -n <oma namespace> -o yaml`) when you change it.
 2. **The model gateway accepts only OMA's identity** for requests that carry
    the task id header: an Istio `AuthorizationPolicy` on the gateway that
    allows OMA's service account (and refuses `oma-sandbox`), or an equivalent

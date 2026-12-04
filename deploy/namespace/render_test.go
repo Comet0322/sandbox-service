@@ -112,17 +112,47 @@ func TestRuntimeEgressRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, c := range map[string]struct{ env, want string }{
-		"no file":     {"RUNTIME_EGRESS=oma", "is not runtime=file"},
-		"empty file":  {"RUNTIME_EGRESS=oma=", "is not runtime=file"},
-		"bad runtime": {"RUNTIME_EGRESS=Oma=" + rules, "runtime 'Oma' is not a DNS-1123 label"},
-		"missing":     {"RUNTIME_EGRESS=oma=" + filepath.Join(dir, "nope.yaml"), "cannot read"},
-		"glob":        {"RUNTIME_EGRESS=*=" + rules, "is not a DNS-1123 label"},
+		"no file":      {"RUNTIME_EGRESS=oma", "is not runtime=file"},
+		"empty file":   {"RUNTIME_EGRESS=oma=", "is not runtime=file"},
+		"bad runtime":  {"RUNTIME_EGRESS=Oma=" + rules, "runtime 'Oma' is not a DNS-1123 label"},
+		"missing":      {"RUNTIME_EGRESS=oma=" + filepath.Join(dir, "nope.yaml"), "cannot read"},
+		"glob":         {"RUNTIME_EGRESS=*=" + rules, "is not a DNS-1123 label"},
+		"twice":        {"RUNTIME_EGRESS=oma=" + rules + " oma=" + rules, "named twice"},
+		"bad instance": {"INSTANCE=Prod", "instance 'Prod' is not a DNS-1123 label"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := render(t, c.env); err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("err = %v, want %q", err, c.want)
 			}
 		})
+	}
+}
+
+// TestRuntimeEgressInstance: with INSTANCE, a runtime's policy selects only
+// that deployment's pods; a rules file without a final newline still renders.
+func TestRuntimeEgressInstance(t *testing.T) {
+	rules := filepath.Join(t.TempDir(), "rules.yaml")
+	if err := os.WriteFile(rules, []byte("- to: [{ipBlock: {cidr: 10.0.0.1/32}}]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policies, err := render(t, "INSTANCE=prod", "RUNTIME_EGRESS=oma="+rules+" agent="+rules, "EXTRA_EGRESS_FILE="+rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []string{"oma", "agent"} {
+		p := policies["sandbox-service-egress-"+rt]
+		sel := p.Spec.PodSelector.MatchLabels
+		if sel["sandbox-service/instance"] != "prod" || sel["sandbox-service/runtime"] != rt || len(sel) != 3 {
+			t.Fatalf("%s selector %v", rt, sel)
+		}
+		if len(p.Spec.Egress) != 1 || p.Spec.Egress[0].To[0].IPBlock == nil || p.Spec.Egress[0].To[0].IPBlock.CIDR != "10.0.0.1/32" {
+			t.Fatalf("%s egress %+v", rt, p.Spec.Egress)
+		}
+	}
+	// The namespace-wide policy keeps its own selector and gets the extra rule.
+	base := policies["sandbox-service-sandboxes"]
+	if len(base.Spec.PodSelector.MatchLabels) != 1 || len(base.Spec.Egress) != 2 {
+		t.Fatalf("base %+v", base.Spec)
 	}
 }
 

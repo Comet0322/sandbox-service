@@ -50,6 +50,10 @@ runtimes:
     ports: ["45000-64999"]
     expiry: {default: 2h, max: 24h}
     snapshot: {volume: work, include: ["."], max_size: 1Gi, retain: 2h}
+  # Not model_egress, though up.sh gives it the model gateway's stand-in:
+  # dev runs it beside oma in sbx-b on purpose, so the e2e can show egress
+  # is per runtime (an oma pod cannot reach the stand-in, a multica pod in
+  # the same namespace can). A real deployment marks it and keeps oma apart.
   multica:
     template: multica-pod.yaml
     execd: workload

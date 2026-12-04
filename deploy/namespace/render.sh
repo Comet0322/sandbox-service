@@ -10,6 +10,8 @@
 #     runtime's pods, and only those (selected by the sandbox-service/runtime
 #     label), a NetworkPolicy of its own. NetworkPolicies add up per pod, so a
 #     runtime gets the base egress plus its own and never another runtime's.
+#     INSTANCE (config.yaml's instance) narrows those policies to that
+#     deployment's pods, for namespaces two deployments share.
 #     EXTRA_EGRESS_FILE, the same kind of list, still applies to every
 #     sandbox pod in the namespace: never put the model (LLM) gateway in it;
 #   - the ServiceAccounts named in SANDBOX_SERVICE_ACCOUNTS (space separated),
@@ -31,14 +33,20 @@ label() { # name what: refuses anything but a DNS-1123 label
 	esac
 }
 for sa in ${SANDBOX_SERVICE_ACCOUNTS:-}; do label "$sa" "service account"; done
+[ -z "${INSTANCE:-}" ] || label "$INSTANCE" "instance"
+seen=" "
 for pair in ${RUNTIME_EGRESS:-}; do
 	case $pair in
 	*=?*) ;;
 	*) echo "render.sh: RUNTIME_EGRESS entry '$pair' is not runtime=file" >&2; exit 1 ;;
 	esac
 	label "${pair%%=*}" "runtime"
+	case $seen in *" ${pair%%=*} "*) echo "render.sh: runtime ${pair%%=*} is named twice in RUNTIME_EGRESS" >&2; exit 1 ;; esac
+	seen="$seen${pair%%=*} "
 	[ -r "${pair#*=}" ] || { echo "render.sh: cannot read ${pair#*=} for runtime ${pair%%=*}" >&2; exit 1; }
 done
+# Egress rules, indented under a policy's egress:, always newline-terminated.
+rules() { awk '{ print "    " $0 }' "$1"; }
 cat <<EOF
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -109,7 +117,7 @@ cat <<EOF
 EOF
 fi
 if [ -n "${EXTRA_EGRESS_FILE:-}" ]; then
-	sed 's/^/    /' "$EXTRA_EGRESS_FILE"
+	rules "$EXTRA_EGRESS_FILE"
 fi
 for pair in ${RUNTIME_EGRESS:-}; do
 	rt=${pair%%=*}
@@ -121,11 +129,11 @@ kind: NetworkPolicy
 metadata: {name: sandbox-service-egress-$rt, namespace: $ns}
 spec:
   podSelector:
-    matchLabels: {app.kubernetes.io/managed-by: sandbox-service, sandbox-service/runtime: $rt}
+    matchLabels: {app.kubernetes.io/managed-by: sandbox-service, sandbox-service/runtime: $rt${INSTANCE:+, sandbox-service/instance: $INSTANCE}}
   policyTypes: [Egress]
   egress:
 EOF
-	sed 's/^/    /' "${pair#*=}"
+	rules "${pair#*=}"
 done
 for sa in ${SANDBOX_SERVICE_ACCOUNTS:-}; do
 cat <<EOF
