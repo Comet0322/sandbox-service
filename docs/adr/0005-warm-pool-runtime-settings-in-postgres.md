@@ -76,8 +76,8 @@ one, as upstream's CRD does.
 - The ConfigMap's runtime section stops being what runs: Postgres is. The
   admin API and the logs must say which version runs, and the operator
   must be able to see it.
-- Warm pods of an old template are replaced in batches, so for a while a
-  create may bind a pod of the previous template. Running sandboxes keep
-  their pods, as before.
+- Warm pods of an old template are replaced in batches. A create binds
+  only a pod of the current template, so while the batches run a create
+  may start cold. Running sandboxes keep their pods, as before.
 - Tests need Postgres: the warm-storm test runs in CI against a service
   container.
