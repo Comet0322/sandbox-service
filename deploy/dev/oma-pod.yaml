@@ -1,7 +1,10 @@
 # For OMA's OpenSandbox adapter: Node.js, sh and tail; commands run in /workspace;
-# the adapter keeps its platform files under /oma, and Environment Work
-# collects Session outputs from /mnt/session/outputs: a non-root user can
-# create either only on a volume.
+# the adapter keeps its platform files under /oma, Environment Work
+# collects Session outputs from /mnt/session/outputs, and places a Session's
+# file resources at their mount paths (OMA's default /mnt/session/uploads;
+# the Multica bridge uses /data/attachments). A non-root user can create
+# any of these only on a volume: a file resource whose mount path is on no
+# volume here is not placed (OMA reports it as a Session warning).
 apiVersion: v1
 kind: Pod
 spec:
@@ -17,8 +20,10 @@ spec:
       workingDir: /workspace
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
       resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 1Gi}}
-      volumeMounts: [{name: work, mountPath: /workspace}, {name: oma, mountPath: /oma}, {name: outputs, mountPath: /mnt/session/outputs}]
+      volumeMounts: [{name: work, mountPath: /workspace}, {name: oma, mountPath: /oma}, {name: outputs, mountPath: /mnt/session/outputs}, {name: uploads, mountPath: /mnt/session/uploads}, {name: data, mountPath: /data}]
   volumes:
     - {name: work, emptyDir: {sizeLimit: 2Gi}}
     - {name: oma, emptyDir: {sizeLimit: 1Gi}}
     - {name: outputs, emptyDir: {sizeLimit: 1Gi}}
+    - {name: uploads, emptyDir: {sizeLimit: 1Gi}}
+    - {name: data, emptyDir: {sizeLimit: 1Gi}}

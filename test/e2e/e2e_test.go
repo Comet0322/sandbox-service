@@ -640,6 +640,12 @@ func TestResolve(t *testing.T) {
 	if sa := kubectl(t, "-n", ons, "get", "pod", opod, "-o", "jsonpath={.spec.serviceAccountName}"); sa != "oma-sandbox" {
 		t.Fatalf("oma pod service account %q", sa)
 	}
+	// OMA places Session file resources as the pod's non-root user: the
+	// default upload root and the Multica bridge's /data/attachments.
+	if out := kubectl(t, "-n", ons, "exec", opod, "-c", "workspace", "--", "sh", "-c",
+		"mkdir -p /data/attachments /mnt/session/uploads/f && touch /data/attachments/a /mnt/session/uploads/f/b && echo ok"); strings.TrimSpace(out) != "ok" {
+		t.Fatalf("oma pod cannot place file resources: %q", out)
+	}
 	ogot, code := r.resolve(ons, podIP(t, ons, opod))
 	if code != http.StatusOK || ogot.SandboxID != osb.ID || ogot.Client != "oma" || ogot.ServiceAccount != "oma-sandbox" {
 		t.Fatalf("resolve oma: %d %+v", code, ogot)
