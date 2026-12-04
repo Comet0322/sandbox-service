@@ -35,8 +35,9 @@ done
 
 # The secrets in the cluster are this checkout's .state (compared by hash).
 if [ -s "$state/client-e2e" ]; then
-	a=$(kubectl -n sandbox-system get secret sandbox-service-secrets -o jsonpath='{.data.client-e2e}' 2>/dev/null | base64 -d | sha256sum | cut -c1-16)
-	b=$(sha256sum <"$state/client-e2e" | cut -c1-16)
+	# Both sides base64, as the Secret stores it: nothing is decoded.
+	a=$(kubectl -n sandbox-system get secret sandbox-service-secrets -o jsonpath='{.data.client-e2e}' 2>/dev/null | sha256sum | cut -c1-16)
+	b=$(base64 -w0 <"$state/client-e2e" | sha256sum | cut -c1-16)
 	[ "$a" = "$b" ] && ok "cluster secrets are $state" || bad "cluster secrets are not this checkout's $state (another checkout ran up.sh)"
 else
 	bad "no $state/client-e2e (run deploy/dev/up.sh from this checkout)"

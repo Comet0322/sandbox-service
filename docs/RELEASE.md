@@ -48,9 +48,19 @@ tagged:
 ```
 
 It runs credscan, Gitleaks (working tree; the company does not scan git
-history, so a history-only hit is reported, not blocking), Semgrep, gosec,
-govulncheck, OSV-Scanner, Trivy, ClamAV and YARA. Read `report.md` in the
-run directory it prints:
+history, so a history-only hit is reported, not blocking), Semgrep,
+OSV-Scanner, Trivy, ClamAV and YARA. Its gosec and govulncheck steps look
+for a `server/` module and skip this repository, so run them here, with
+binaries built by this repository's Go toolchain (an older gosec cannot
+type-check and silently scans less):
+
+```bash
+GOBIN=/tmp/sec go install github.com/securego/gosec/v2/cmd/gosec@latest golang.org/x/vuln/cmd/govulncheck@latest
+/tmp/sec/gosec -quiet ./...
+/tmp/sec/govulncheck ./... && (cd test/sdk/go && /tmp/sec/govulncheck ./...)
+```
+
+Read `report.md` in the run directory scan.sh prints:
 
 - **credscan and hard-coded secrets are CRITICAL** for the company: any
   variable, constant or field named like `token`, `secret`, `password`,
@@ -59,7 +69,9 @@ run directory it prints:
   comment.
 - Gitleaks working tree: zero findings.
 - Semgrep, gosec: no rule fired that the previous release did not have, or
-  each new one fixed or triaged with the user.
+  each new one fixed or triaged with the user. At v0.1.0 gosec reports six,
+  all from before it: G115 in `internal/kube/kube.go` (3) and
+  `internal/engine/ops.go` (1), G304 in `internal/config/config.go` (2).
 - govulncheck, OSV, Trivy: no known-fixable vulnerability; a fixed Go
   standard library vulnerability means bumping the toolchain (`go.mod`,
   `Dockerfile`, `Dockerfile.execd`).

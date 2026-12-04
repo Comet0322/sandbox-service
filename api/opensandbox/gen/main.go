@@ -76,7 +76,9 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
-	os.Stdout.Write(append(b, '\n'))
+	if _, err := os.Stdout.Write(append(b, '\n')); err != nil {
+		fail(err)
+	}
 }
 
 // strip drops annotations (description, example, examples) from a schema;
