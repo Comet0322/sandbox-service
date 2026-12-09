@@ -24,6 +24,116 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+## [v0.4.0] - 2026-12-09
+
+A sandbox reaches the internet only through a new egress proxy, and only
+the domains its create's `networkPolicy` names. A client with
+`image_override` may run its own image and entrypoint. Upgrading from
+v0.3.0 needs the namespaces re-rendered and the config extended **before**
+the rollout (docs/DEPLOYMENT.md "Upgrading from v0.3.0").
+
+### Added
+
+- A create may carry OpenSandbox's `networkPolicy` with domain rules
+  (`defaultAction` `deny` or omitted; exact names and `*.` wildcards).
+  A runtime accepts it only with `egress: {max_domains, allow_wildcard}`;
+  `GET /sandboxes/{id}` returns it. `allow`, IPs, CIDRs, `ports` and more
+  domains than `max_domains` are refused (400).
+- The egress proxy (`cmd/egress-proxy`, `Dockerfile.egress-proxy`,
+  `deploy/service/egress-proxy.yaml`): an HTTP and CONNECT forward proxy
+  that resolves a pod's token with the service, allows the sandbox's
+  domains on ports 80 and 443, refuses private and cluster addresses, and
+  logs sandbox, host and decision, never the token.
+- `POST /v1/resolve` with `{"proxyToken", "sourceIp"}` for a resolver
+  client: the sandbox and its domains, or 404 for an unknown, forged,
+  warm, paused or other-address token.
+- `config.yaml`: `egress_proxy` (`url`, `no_proxy`); per runtime `egress`,
+  `no_proxy` and `infra_egress`; `network_policy` (render.sh's inputs) for
+  the egress check; `registries`; per client `image_override`.
+- The egress check: control watches the NetworkPolicies of its
+  namespaces. A policy that gives a runtime's pods more than DNS, the
+  object store, the proxy and the runtime's `infra_egress` makes the
+  runtime unhealthy: creates and resumes get 503 `RUNTIME_UNHEALTHY`;
+  `GET :9090/v1/admin/health` and the inventory's `runtimeHealth` name
+  the policy.
+- Image and entrypoint override for clients with `image_override`: an
+  image from an allowed registry runs as a fresh workload container with
+  only the service's layer (execd, the snapshot volume, credential and
+  proxy env), never from the warm pool; a resume runs the recorded image
+  and checks the allowlist again.
+
+### Changed
+
+- Every sandbox pod's workload gets `HTTP_PROXY`, `HTTPS_PROXY` (and lower
+  case) with its own token, and `NO_PROXY`, whenever `egress_proxy` is set.
+  They replace the template's values of the same names.
+- `render.sh`: every sandbox pod may reach the egress proxy (`PROXY_PORT`,
+  default 3128) besides DNS and the object store. Each `RUNTIME_EGRESS`
+  file is that runtime's infra only; the dev and example files no longer
+  open the internet.
+- The Role in each sandbox namespace gains `get`, `list`, `watch` on
+  `networking.k8s.io` NetworkPolicies (read only).
+- The runtime set is stored in format 2.
+- `object_store_port` and the egress proxy URL's port are refused outside
+  1 to 65535.
+
+### Breaking
+
+- `render.sh` refuses `EXTRA_EGRESS_FILE`: give each runtime its infra in
+  `RUNTIME_EGRESS` and `infra_egress`.
+- A create whose `entrypoint` is not the runtime's gets 400 (it was
+  ignored). Absent, `[]` and the SDKs' default `["tail","-f","/dev/null"]`
+  still mean the runtime's own. Another `image.uri` without
+  `image_override` gets 403.
+- With `egress_proxy` set, every pod has proxy env: a workload host that
+  is not in `no_proxy` goes to the proxy and is refused unless the sandbox
+  names it. List each runtime's infra hosts (the manager, the OMA control
+  plane, the git gateway, the model gateway) in its `no_proxy`.
+- If an earlier build of the egress proxy ran (before this release),
+  delete `deployment/egress-proxy` once before applying: its selector
+  changed.
+
+### Pins
+
+- `OPENSANDBOX_COMMIT`: `2a87a12db283083b8a07a405c6f8ce3315f504de`
+  (unchanged).
+- Go: `go 1.26.10`, toolchain `go1.27.4` (unchanged); the egress proxy is
+  built with `golang:1.27.4` on `distroless/static-debian12:nonroot`.
+
+### Deploying
+
+- Migrations: **0005** (`sandboxes.egress_domains`, default `[]`) and
+  **0006** (`sandboxes.image`, null), applied at start; existing rows get
+  no domains and the runtime's image.
+- No rollback by redeploying the older image alone: v0.3.0 cannot read the
+  format 2 runtime set (it stays out of the warm pools), and sandboxes with
+  a `networkPolicy` or an image of their own would resume without them.
+  Restore the database from before the upgrade, or fix forward.
+- A third image, `egress-proxy:vX.Y.Z`, and the Secret
+  `egress-proxy-secrets` (`resolver-key`, the key of a resolver client).
+
+### Rollout
+
+- **From v0.3.0**: re-render the sandbox namespaces, extend `config.yaml`
+  and raise `runtimes_version`, then the default rolling update. The v0.3.0
+  replicas report `behind` and leave the warm pools from the moment the
+  first v0.4.0 replica stores the set; every warm pod is replaced once,
+  `max_unavailable` at a time. Running sandboxes keep their pods (without
+  proxy env) until their next pause and resume. A create or resume served
+  by a v0.3.0 replica during the rollout gets a pod without proxy env,
+  which fails closed until its next resume; `Recreate` avoids that window
+  (docs/evidence/kind-upgrade-v0.3.0-to-v0.4.0.md).
+- **From v0.2.0**: the same, after v0.3.0's rules (a rolling update).
+- **From v0.1.0**: with `Recreate`, as for v0.3.0, plus the steps above.
+- Keep `image_override` off until the egress NetworkPolicies are in place.
+
+### Compatibility
+
+- OpenSandbox lifecycle spec 0.1.0 (now with `networkPolicy` domain rules
+  and `image`/`entrypoint` as described in docs/DEPLOYMENT.md "API
+  compatibility"); Python SDK `opensandbox==1.3.0` and Go SDK v1.3.0
+  (`test/sdk`), OMA `9b9801d2` (`test/oma`).
+
 ## [v0.3.0] - 2026-12-04
 
 Control rolls out with a rolling update by default. Upgrading from v0.1.0
@@ -243,7 +353,8 @@ its decisions recorded and execd on the latest security fork.
   call (`test/sdk`).
 - OMA's OpenSandbox adapter at OMA `b51ca89` (`test/oma`).
 
-[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.4.0...HEAD
+[v0.4.0]: https://github.com/Comet0322/sandbox-service/compare/v0.3.0...v0.4.0
 [v0.3.0]: https://github.com/Comet0322/sandbox-service/compare/v0.2.0...v0.3.0
 [v0.2.0]: https://github.com/Comet0322/sandbox-service/compare/v0.1.0...v0.2.0
 [v0.1.0]: https://github.com/Comet0322/sandbox-service/releases/tag/v0.1.0

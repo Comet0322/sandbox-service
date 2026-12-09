@@ -22,15 +22,17 @@ passes Pod Security `restricted` if the template does.
 
 ## 1. Build the images
 
-Build from a release tag (see [CHANGELOG.md](../CHANGELOG.md)); both images
-carry the release's version as their tag:
+Build from a release tag (see [CHANGELOG.md](../CHANGELOG.md)); all three
+images carry the release's version as their tag:
 
 ```bash
-git checkout v0.2.0
-docker build -t registry.example.internal/sandbox-service:v0.2.0 .
-docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.2.0 .
-docker push registry.example.internal/sandbox-service:v0.2.0
-docker push registry.example.internal/sandbox-execd:v0.2.0
+git checkout v0.4.0
+docker build -t registry.example.internal/sandbox-service:v0.4.0 .
+docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.4.0 .
+docker build -f Dockerfile.egress-proxy -t registry.example.internal/egress-proxy:v0.4.0 .
+docker push registry.example.internal/sandbox-service:v0.4.0
+docker push registry.example.internal/sandbox-execd:v0.4.0
+docker push registry.example.internal/egress-proxy:v0.4.0
 ```
 
 Image tags:
@@ -39,9 +41,10 @@ Image tags:
 | --- | --- | --- |
 | `sandbox-service` | `vX.Y.Z`, the git tag | `Dockerfile` at that tag |
 | `sandbox-execd` | `vX.Y.Z`, the same git tag | `Dockerfile.execd` at that tag, so the execd commit is the `OPENSANDBOX_COMMIT` the CHANGELOG names for that version |
+| `egress-proxy` | `vX.Y.Z`, the same git tag | `Dockerfile.egress-proxy` at that tag (from v0.4.0) |
 
 A tag is never rebuilt or moved: a fix is a new version. Set the overlay's
-`images:` to the service tag and `execd.image` in `config.yaml` to the execd
+`images:` to the service and egress-proxy tags and `execd.image` in `config.yaml` to the execd
 tag of the same version. Builds that are not releases (kind, branches) use
 another tag (`dev`, the commit), never a `v` one.
 
@@ -57,7 +60,7 @@ of the fork, at the same commit:
 ```bash
 docker build -f Dockerfile.execd \
   --build-arg OPENSANDBOX_REPO=https://git.example.internal/mirrors/OpenSandbox.git \
-  -t registry.example.internal/sandbox-execd:v0.2.0 .
+  -t registry.example.internal/sandbox-execd:v0.4.0 .
 ```
 
 Scan both images before use, and again after bumping the commit
@@ -178,6 +181,44 @@ old or new, runs the runtime set stored in Postgres, so warm pools move
 once ([ADR 0005](adr/0005-warm-pool-runtime-settings-in-postgres.md)).
 This holds from v0.2.0 on.
 
+### Upgrading from v0.3.0
+
+v0.4.0 adds the egress proxy and changes what the sandbox namespaces must
+grant. In this order:
+
+1. **Namespaces first.** Re-render every sandbox namespace with v0.4.0's
+   `render.sh` and apply it: the Role gains `get`, `list`, `watch` on
+   NetworkPolicies, and every sandbox pod may reach the egress proxy.
+   `EXTRA_EGRESS_FILE` is refused now: move its rules into each runtime's
+   `RUNTIME_EGRESS` file (the internet goes through the proxy, never a
+   file). The policy names are unchanged, so `kubectl apply` updates them in
+   place; delete any policy of your own that gives sandbox pods more, or
+   the [egress check](#egress) marks its runtimes unhealthy.
+2. **Config.** Add `egress_proxy` (URL and `no_proxy`), each runtime's
+   `no_proxy` and `infra_egress` (the same file as its `RUNTIME_EGRESS`),
+   a resolver client for the proxy, and `network_policy` if you want the
+   check. Raise `runtimes_version`: v0.4.0 stores the set in format 2.
+   Create the Secret `egress-proxy-secrets` (`resolver-key`: that client's
+   key).
+3. **Deploy** with the default rolling update. The proxy Deployment starts
+   for the first time. Each v0.3.0 replica reads format 1 at most: once the
+   first v0.4.0 replica stores the set, the old ones log `runtime set
+   behind` and leave the warm pools alone until they are gone. Every warm
+   pod is replaced once (the proxy env is in the pod), `max_unavailable` at
+   a time.
+
+Migrations 0005 (`egress_domains`) and 0006 (`image`) add columns with
+defaults; existing sandboxes get no domains and the runtime's image.
+Running sandboxes keep their pods, without proxy env, until they are
+paused and resumed. A create or resume served by a v0.3.0 replica during
+the rollout also gets a pod without proxy env: it fails closed (the new
+NetworkPolicies give it no internet) until its next resume. To avoid that
+window, use `Recreate` for this rollout as for v0.1.0 below.
+
+If you ran an earlier build of the egress proxy (from this branch, before
+the release), delete `deployment/egress-proxy` once before applying: its
+selector changed, and a Deployment's selector cannot.
+
 ### Upgrading from v0.2.0
 
 Upgrade directly; the default rolling update is right.
@@ -225,7 +266,13 @@ a user of their own. The guard is a net, not the path: use `Recreate`.
 
 ### Rolling back
 
-To v0.2.0: roll back directly. To v0.1.0: use `Recreate` (v0.1.0 opens the
+From v0.4.0, not by the image alone: v0.3.0 replicas cannot read the
+format 2 runtime set and stay out of the warm pools, and sandboxes created
+with a `networkPolicy` or an image of their own would resume without it.
+Restore the database from before the upgrade, or stay on v0.4.0 and fix
+forward.
+
+To v0.2.0 (from v0.3.0): roll back directly. To v0.1.0: use `Recreate` (v0.1.0 opens the
 newer database and ignores its new tables); going forward again from v0.1.0
 is an upgrade from v0.1.0 again.
 

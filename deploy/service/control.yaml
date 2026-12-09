@@ -30,7 +30,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: control
-          image: sandbox-service:v0.3.0
+          image: sandbox-service:v0.4.0
           args: ["-role", "control", "-config", "/etc/sandbox-service/config.yaml"]
           ports:
             - {name: api, containerPort: 8080}

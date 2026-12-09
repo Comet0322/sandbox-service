@@ -1,7 +1,7 @@
 # Releasing a version
 
-A release is an annotated git tag `vX.Y.Z` on `main` and two images with the
-same tag. Do every step, in order, on the commit you will tag; a step that
+A release is an annotated git tag `vX.Y.Z` on `main` and three images with
+the same tag. Do every step, in order, on the commit you will tag; a step that
 fails stops the release. Versions follow semver as `CHANGELOG.md` describes.
 
 ## 1. Code checks
@@ -65,7 +65,8 @@ binaries built by this repository's Go toolchain (an older gosec cannot
 type-check and silently scans less):
 
 ```bash
-GOBIN=/tmp/sec go install github.com/securego/gosec/v2/cmd/gosec@latest golang.org/x/vuln/cmd/govulncheck@latest
+GOBIN=/tmp/sec go install github.com/securego/gosec/v2/cmd/gosec@latest
+GOBIN=/tmp/sec go install golang.org/x/vuln/cmd/govulncheck@latest
 /tmp/sec/gosec -quiet ./...
 /tmp/sec/govulncheck ./... && (cd test/sdk/go && /tmp/sec/govulncheck ./...)
 ```
@@ -85,7 +86,7 @@ Read `report.md` in the run directory scan.sh prints:
 - govulncheck, OSV, Trivy: no known-fixable vulnerability; a fixed Go
   standard library vulnerability means bumping the toolchain (`go.mod`,
   `Dockerfile`, `Dockerfile.execd`).
-- Scan the two images built in step 6 with Trivy as well when execd's pin
+- Scan the three images built in step 6 with Trivy as well when execd's pin
   or a base image changed.
 
 ## 4. Records
@@ -125,8 +126,9 @@ From the tag:
 git checkout vX.Y.Z
 docker build -t <registry>/sandbox-service:vX.Y.Z .
 docker build -f Dockerfile.execd -t <registry>/sandbox-execd:vX.Y.Z .
+docker build -f Dockerfile.egress-proxy -t <registry>/egress-proxy:vX.Y.Z .
 ```
 
 Inside the company add `--build-arg OPENSANDBOX_REPO=<internal mirror of
-the fork>` to the execd build (same commit). Push both, and set the
-deployment overlay to the same tag for both.
+the fork>` to the execd build (same commit). Push all three, and set the
+deployment overlay to the same tag for each.

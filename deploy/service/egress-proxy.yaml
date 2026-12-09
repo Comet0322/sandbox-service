@@ -29,7 +29,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: proxy
-          image: egress-proxy:v0.3.0
+          image: egress-proxy:v0.4.0
           args: ["-listen", ":3128", "-resolve-url", "http://sandbox-service:8080/v1/resolve",
                  "-resolver-key-file", "/etc/egress-proxy/resolver-key"]
           ports:
