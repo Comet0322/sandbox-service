@@ -244,7 +244,9 @@ func (e *Engine) bind(ctx context.Context, sb *store.Sandbox, p *store.Pod) erro
 // pause snapshots a running sandbox and deletes its pod. Every step may be
 // repeated by another replica after a crash: a ready snapshot taken since
 // the pause began is used as it is, and once an attempt has inserted its
-// snapshot the pause completes or fails, never returns to Running.
+// snapshot, a retry completes the pause or fails it, never returns to
+// Running. The attempt that stopped the workload continues it when its
+// snapshot fails, and returns the sandbox to Running.
 func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtime) error {
 	back := func(reason, msg string) error {
 		sb.State, sb.Reason, sb.Message = store.Running, reason, msg
@@ -305,9 +307,11 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 	if err := e.st.InsertPauseSnapshot(ctx, sn); err != nil {
 		return err
 	}
-	// From here the workload's processes are stopped: the sandbox can no
-	// longer go back to Running, and activity no longer cancels the pause.
-	err = e.stopWorkload(ctx, sb, rt, p.IP)
+	// From here the workload's processes are stopped: activity no longer
+	// cancels the pause, and only this attempt, which knows what it
+	// stopped, can take the sandbox back to Running.
+	pids, err := e.stopWorkload(ctx, sb, rt, p.IP)
+	stoppedHere := err == nil
 	var res *snapResult
 	if err == nil {
 		res, err = e.takeSnapshot(ctx, sb, rt, p.IP, sn.ObjectKey, true)
@@ -318,6 +322,15 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		e.audit("pause failed", "sandbox", sb.ID, "error", err.Error())
 		if p, perr := alive(); perr == nil && p == nil {
 			return lostPod("the pod was lost while pausing")
+		}
+		// As OpenSandbox's KeepFS (OSEP-0015): the pod stays and the
+		// sandbox runs on, once its processes are continued.
+		if stoppedHere {
+			cerr := e.continueWorkload(sb, rt, p.IP, pids)
+			if cerr == nil {
+				return back(ReasonPauseFailed, err.Error())
+			}
+			e.audit("pause continue failed", "sandbox", sb.ID, "error", cerr.Error())
 		}
 		return fail(ReasonPauseFailed, err.Error())
 	}

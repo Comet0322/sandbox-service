@@ -47,10 +47,14 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 - A pause stops (`SIGSTOP`) the sandbox's processes, every execd but
   excepted, before its snapshot, through the execd clients use, so
   nothing writes while tar runs; a file that changes anyway fails the
-  pause. Once they are stopped, a failed pause deletes the pod and leaves
-  the sandbox `Failed` (`PAUSE_FAILED`) instead of `Running`, and
-  activity no longer cancels it; so does a retry after a replica crashed
-  past the stop (its pause snapshot row marks it, timed by Postgres). In
+  pause. A snapshot that fails after the stop continues (`SIGCONT`) what
+  that attempt stopped, keeps the pod and returns the sandbox to
+  `Running` with `PAUSE_FAILED`, as OpenSandbox's KeepFS failure handling
+  (OSEP-0015). Only when the continue fails, or a retry after a replica
+  crashed past the stop (its pause snapshot row marks it, timed by
+  Postgres) cannot know what was stopped, does the pause delete the pod
+  and leave the sandbox `Failed` (`PAUSE_FAILED`). Activity no longer
+  cancels a pause once it has stopped the processes. In
   sidecar mode the template's own container is out of execd's reach and
   is not stopped. While a sandbox is `Pausing`, the gateway no longer
   forwards: it holds the request as for a paused sandbox (an auto-pause

@@ -197,7 +197,7 @@ The same archive as a pause's step 1 and 2 below, while the sandbox keeps runnin
 2. Record the snapshot (object key, size, digest, generation).
 3. Delete the pod. `Paused`.
 
-A failure before the stop leaves the sandbox `Running` with the reason (as OpenSandbox); once its processes are stopped, a failure in 1 or 2 deletes the pod and leaves it `Failed` (`PAUSE_FAILED`). While `Pausing`, the gateway forwards nothing: a request waits as for a paused sandbox (served when the sandbox is `Running` again, woken after the pause if its policy allows). An auto-pause is cancelled when a request arrives before the stop.
+A failure before the stop leaves the sandbox `Running` with the reason (as OpenSandbox); a failure in 1 or 2 after the stop continues (`SIGCONT`) the processes that attempt stopped, keeps the pod and leaves the sandbox `Running` with `PAUSE_FAILED`, as OpenSandbox's KeepFS failure handling (OSEP-0015). Only when the continue fails, or a retry after a replica crashed finds an earlier attempt's pause snapshot (it may have stopped them), does the pause delete the pod and leave the sandbox `Failed` (`PAUSE_FAILED`); activity no longer cancels it once stopped. While `Pausing`, the gateway forwards nothing: a request waits as for a paused sandbox (served when the sandbox is `Running` again, woken after the pause if its policy allows). An auto-pause is cancelled when a request arrives before the stop.
 
 ### Resume
 

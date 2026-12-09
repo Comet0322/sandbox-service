@@ -349,3 +349,56 @@ func TestExecdOfFollowsThePod(t *testing.T) {
 		t.Errorf("unknown pod: %s, in workload %v", base, w)
 	}
 }
+
+// TestFailedPauseContinuesTheWorkload: a pause's snapshot that fails (here
+// above max_size) after the stop continues what the stop stopped, as
+// OpenSandbox's KeepFS: the writer runs again.
+func TestFailedPauseContinuesTheWorkload(t *testing.T) {
+	if _, err := exec.LookPath("zstd"); err != nil {
+		t.Skip("zstd not installed")
+	}
+	src, tmp := t.TempDir(), t.TempDir()
+	log := filepath.Join(src, "w/log")
+	write(t, log, "", 0o600)
+	parent := exec.Command("/bin/sh", "-c", `while :; do printf 'x\n' >> "$F"; sleep 0.01; done`)
+	parent.Env = append(os.Environ(), "F="+log)
+	parent.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := parent.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-parent.Process.Pid, syscall.SIGKILL); _ = parent.Wait() })
+	size := func() int64 { fi, _ := os.Stat(log); return fi.Size() }
+	grows := func() bool {
+		a := size()
+		for i := 0; i < 100; i++ {
+			time.Sleep(20 * time.Millisecond)
+			if size() != a {
+				return true
+			}
+		}
+		return false
+	}
+	if !grows() {
+		t.Fatal("the writer wrote nothing")
+	}
+
+	out, errOut, err := run(t, stopScript, "STOP_ROOT="+strconv.Itoa(parent.Process.Pid))
+	_, pids, ok := strings.Cut(out, "STOPPED")
+	if err != nil || !ok || strings.TrimSpace(pids) == "" {
+		t.Fatalf("stop: %v\n%s\n%s", err, out, errOut)
+	}
+	if grows() {
+		t.Fatal("the writer still writes after the stop")
+	}
+	rt := &config.Runtime{Snapshot: &config.Snapshot{Include: []string{"w"}}, MaxBytes: 1}
+	srv, _ := objectServer(t)
+	if _, errOut, err := run(t, snapshotScript(rt, true), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err == nil || !strings.Contains(errOut, "SNAPSHOT_TOO_LARGE") {
+		t.Fatalf("the snapshot should fail above max_size: %v %s", err, errOut)
+	}
+	if out, errOut, err := run(t, continueScript, "STOP_PIDS="+strings.TrimSpace(pids)); err != nil || !strings.Contains(out, "CONTINUED") {
+		t.Fatalf("continue: %v\n%s\n%s", err, out, errOut)
+	}
+	if !grows() {
+		t.Fatal("the writer did not run again after the continue")
+	}
+}
