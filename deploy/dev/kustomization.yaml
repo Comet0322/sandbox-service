@@ -10,11 +10,12 @@ resources:
   - nodeport.yaml
 images:
   - {name: sandbox-service, newName: sandbox-service, newTag: dev}
+  - {name: egress-proxy, newName: egress-proxy, newTag: dev}
 configMapGenerator:
   - name: sandbox-service-config
     files: [config.yaml, generic-pod.yaml, oma-pod.yaml, multica-pod.yaml]
 patches:
-  - target: {kind: Deployment, name: sandbox-(service|gateway)}
+  - target: {kind: Deployment, name: (sandbox-service|sandbox-gateway|egress-proxy)}
     patch: |-
       - op: add
         path: /spec/template/spec/containers/0/imagePullPolicy
