@@ -1,0 +1,64 @@
+# The sandboxes' egress proxy: every sandbox pod's HTTP(S)_PROXY. It asks
+# the control API (POST /v1/resolve) which sandbox a proxy token belongs to,
+# as a resolver client whose key is in the Secret egress-proxy-secrets
+# (key resolver-key). Sandbox pods reach it on egress-proxy:3128.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egress-proxy
+  labels: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: egress-proxy}
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: egress-proxy}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: egress-proxy}
+    spec:
+      serviceAccountName: egress-proxy
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: proxy
+          image: egress-proxy:v0.3.0
+          args: ["-listen", ":3128", "-resolve-url", "http://sandbox-service:8080/v1/resolve",
+                 "-resolver-key-file", "/etc/egress-proxy/resolver-key"]
+          ports:
+            - {name: proxy, containerPort: 3128}
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: secrets, mountPath: /etc/egress-proxy, readOnly: true}
+          readinessProbe:
+            tcpSocket: {port: proxy}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: proxy}
+            periodSeconds: 10
+            failureThreshold: 6
+      volumes:
+        - name: secrets
+          secret: {secretName: egress-proxy-secrets, defaultMode: 0440}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: egress-proxy
+spec:
+  selector: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: egress-proxy}
+  ports:
+    - {name: proxy, port: 3128, targetPort: proxy}

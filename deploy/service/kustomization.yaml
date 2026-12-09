@@ -8,6 +8,7 @@ resources:
   - control.yaml
   - gateway.yaml
   - services.yaml
+  - egress-proxy.yaml
 labels:
   - pairs: {app.kubernetes.io/part-of: sandbox-service}
     includeSelectors: false

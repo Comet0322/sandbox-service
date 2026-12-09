@@ -7,6 +7,7 @@ resources:
   - https://github.com/Comet0322/sandbox-service//deploy/service?ref=main # or a local copy
 images:
   - {name: sandbox-service, newName: registry.example.internal/sandbox-service, newTag: v1} # PLACEHOLDER
+  - {name: egress-proxy, newName: registry.example.internal/egress-proxy, newTag: v1} # PLACEHOLDER
 configMapGenerator:
   - name: sandbox-service-config
     files: [config.yaml, multica-pod.yaml, oma-pod.yaml]
