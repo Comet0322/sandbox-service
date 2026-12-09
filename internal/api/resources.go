@@ -13,7 +13,8 @@ import (
 )
 
 // sdkDefaultLimits is what OpenSandbox's SDKs send as resourceLimits when
-// the caller gives none, so it counts as no limits, like an absent one.
+// the caller gives none, so it counts as no limits even on a runtime smaller
+// than it.
 var sdkDefaultLimits = map[string]string{"cpu": "1", "memory": "2Gi"}
 
 // resourceNames maps OpenSandbox's resource keys to Kubernetes ones.
@@ -27,10 +28,12 @@ var resourceNames = map[string]corev1.ResourceName{
 	"ephemeral-storage": corev1.ResourceEphemeralStorage,
 }
 
-// checkResources refuses a create's resourceLimits or resourceRequests
-// unless each value equals the runtime workload container's own: a sandbox
-// gets its runtime's resources, so another value would be dropped.
-func checkResources(field string, raw json.RawMessage, sdkDefault map[string]string, runtime corev1.ResourceList, rtName string) error {
+// checkResources treats the runtime workload container's resources as a
+// ceiling: a sandbox always gets its runtime's resources, so a create asking
+// for no more than those is met, and one asking for more is refused with
+// what the runtime provides. A limit the runtime leaves unset is unlimited,
+// so any limit is met; a request it leaves unset guarantees nothing.
+func checkResources(field string, raw json.RawMessage, sdkDefault map[string]string, runtime corev1.ResourceList, unsetIsUnlimited bool, rtName string) error {
 	if !present(raw) {
 		return nil
 	}
@@ -52,10 +55,13 @@ func checkResources(field string, raw json.RawMessage, sdkDefault map[string]str
 		}
 		have, ok := runtime[name]
 		if !ok {
-			return fmt.Errorf("%s.%s %q: runtime %s sets no %s; a sandbox gets its runtime's resources", field, key, asked[key], rtName, name)
+			if unsetIsUnlimited {
+				continue
+			}
+			return fmt.Errorf("%s.%s %q is more than runtime %s provides (no %s); a sandbox gets its runtime's resources", field, key, asked[key], rtName, name)
 		}
-		if q.Cmp(have) != 0 {
-			return fmt.Errorf("%s.%s %q is not runtime %s's %s (%s); a sandbox gets its runtime's resources", field, key, asked[key], rtName, name, have.String())
+		if q.Cmp(have) > 0 {
+			return fmt.Errorf("%s.%s %q is more than runtime %s provides (%s %s); a sandbox gets its runtime's resources", field, key, asked[key], rtName, name, have.String())
 		}
 	}
 	return nil

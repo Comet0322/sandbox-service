@@ -395,11 +395,11 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 		return
 	}
 	res := workloadResources(rt)
-	if err := checkResources("resourceLimits", req.ResourceLimits, sdkDefaultLimits, res.Limits, rt.Name); err != nil {
+	if err := checkResources("resourceLimits", req.ResourceLimits, sdkDefaultLimits, res.Limits, true, rt.Name); err != nil {
 		bad(err.Error())
 		return
 	}
-	if err := checkResources("resourceRequests", req.ResourceRequests, nil, res.Requests, rt.Name); err != nil {
+	if err := checkResources("resourceRequests", req.ResourceRequests, nil, res.Requests, false, rt.Name); err != nil {
 		bad(err.Error())
 		return
 	}

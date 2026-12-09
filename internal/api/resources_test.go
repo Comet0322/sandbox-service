@@ -6,16 +6,16 @@ import (
 	"testing"
 )
 
-func TestCreateRefusesOtherResources(t *testing.T) {
+func TestCreateRefusesMoreThanTheRuntime(t *testing.T) {
 	h := newServer(t, nil, "")
 	cases := []struct {
 		name string
 		body map[string]any
 		want string
 	}{
-		{"another cpu limit", map[string]any{"resourceLimits": map[string]string{"cpu": "99"}}, "is not runtime r1's cpu (500m)"},
-		{"another memory request", map[string]any{"resourceRequests": map[string]string{"memory": "2Gi"}}, "is not runtime r1's memory (512Mi)"},
-		{"a resource the runtime does not set", map[string]any{"resourceLimits": map[string]string{"gpu": "1"}}, "sets no nvidia.com/gpu"},
+		{"more cpu", map[string]any{"resourceLimits": map[string]string{"cpu": "99"}}, "is more than runtime r1 provides (cpu 500m)"},
+		{"more memory requested", map[string]any{"resourceRequests": map[string]string{"memory": "2Gi"}}, "is more than runtime r1 provides (memory 512Mi)"},
+		{"a request the runtime does not set", map[string]any{"resourceRequests": map[string]string{"gpu": "1"}}, "provides (no nvidia.com/gpu)"},
 		{"an unknown key", map[string]any{"resourceLimits": map[string]string{"tpu": "1"}}, "resourceLimits.tpu is not a known resource"},
 		{"not a quantity", map[string]any{"resourceLimits": map[string]string{"cpu": "lots"}}, "is not a quantity"},
 		{"not strings", map[string]any{"resourceLimits": map[string]any{"cpu": 1}}, "must be an object of strings"},
@@ -29,7 +29,7 @@ func TestCreateRefusesOtherResources(t *testing.T) {
 	}
 }
 
-func TestCreateAcceptsTheRuntimesResources(t *testing.T) {
+func TestCreateAcceptsUpToTheRuntime(t *testing.T) {
 	h := newServer(t, testStore(t), "")
 	for _, body := range []map[string]any{
 		{},
@@ -38,6 +38,9 @@ func TestCreateAcceptsTheRuntimesResources(t *testing.T) {
 		{"resourceLimits": map[string]string{"cpu": "1000m", "memory": "2048Mi"}},
 		{"resourceLimits": map[string]string{"cpu": "0.5", "memory": "1024Mi", "disk": "4Gi"}},
 		{"resourceLimits": map[string]string{"storage": "4Gi"}, "resourceRequests": map[string]string{"cpu": "250m", "memory": "512Mi"}},
+		{"resourceLimits": map[string]string{"cpu": "100m", "memory": "256Mi", "disk": "1Gi"}, "resourceRequests": map[string]string{"cpu": "0.1"}},
+		{"resourceLimits": map[string]string{"gpu": "1"}}, // the runtime sets no gpu limit: unlimited
+
 	} {
 		code, out := do(t, h, "POST", "/v1/sandboxes", body)
 		if code != http.StatusAccepted {
