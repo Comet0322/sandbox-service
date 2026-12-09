@@ -51,7 +51,7 @@ func TestViolation(t *testing.T) {
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: minio}}}]
       ports: [{port: 9000, protocol: TCP}]
-    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: sandbox-system}}, podSelector: {matchLabels: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: egress-proxy}}}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: sandbox-system}}, podSelector: {matchLabels: {app.kubernetes.io/name: egress-proxy, app.kubernetes.io/part-of: sandbox-service}}}]
       ports: [{port: 3128, protocol: TCP}]
 `, false},
 		"equal infra rule":                {rt + "  egress: [{to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ctl}}, podSelector: {matchLabels: {app: manager}}}], ports: [{port: 8080, protocol: TCP}]}]\n", false},

@@ -116,7 +116,7 @@ spec:
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
     - to:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $svc}}
-          podSelector: {matchLabels: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: egress-proxy}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: egress-proxy, app.kubernetes.io/part-of: sandbox-service}}
       ports: [{port: $proxy_port, protocol: TCP}]
 EOF
 if [ -n "${OBJECT_STORE_NAMESPACE:-}" ]; then

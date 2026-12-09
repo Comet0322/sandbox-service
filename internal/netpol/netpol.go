@@ -21,7 +21,7 @@ import (
 )
 
 // ProxyLabels select the egress proxy's pods (deploy/service/egress-proxy.yaml).
-var ProxyLabels = map[string]string{"app.kubernetes.io/name": "sandbox-service", "app.kubernetes.io/component": "egress-proxy"}
+var ProxyLabels = map[string]string{"app.kubernetes.io/name": "egress-proxy", "app.kubernetes.io/part-of": "sandbox-service"}
 
 const nsLabel = "kubernetes.io/metadata.name"
 
