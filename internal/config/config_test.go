@@ -316,6 +316,18 @@ func TestInfraEgressAndNetworkPolicy(t *testing.T) {
 	if p := c.NetworkPolicy; p.ProxyPort != 3128 || p.ObjectStorePort != 9000 {
 		t.Fatalf("network_policy %+v", p)
 	}
+	for bad, want := range map[string]string{
+		"egress_proxy: {url: http://proxy.svc:70000}\n" + np:                                                        "egress_proxy.url: port",
+		"egress_proxy: {url: http://proxy.svc:0}\n" + np:                                                            "egress_proxy.url: port",
+		proxy + "network_policy: {service_namespace: svc, object_store_namespace: svc, object_store_port: 70000}\n": "object_store_port",
+	} {
+		if err := os.WriteFile(path, []byte(bad+string(raw)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%q: %v", bad, err)
+		}
+	}
 }
 
 func TestRegistryOf(t *testing.T) {

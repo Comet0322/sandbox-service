@@ -156,7 +156,19 @@ func (p *EgressProxy) check() error {
 		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("egress_proxy.url: http://host:port, without credentials or path")
 	}
+	if _, err := proxyPort(u); err != nil {
+		return err
+	}
 	return checkNoProxy("egress_proxy.no_proxy", p.NoProxy)
+}
+
+// proxyPort is the egress proxy URL's port, 1 to 65535.
+func proxyPort(u *url.URL) (int32, error) {
+	n, err := strconv.ParseUint(u.Port(), 10, 16)
+	if err != nil || n == 0 {
+		return 0, errors.New("egress_proxy.url: port 1 to 65535")
+	}
+	return int32(n), nil
 }
 
 // NetworkPolicy is render.sh's view of the network: every sandbox pod
@@ -169,9 +181,9 @@ type NetworkPolicy struct {
 	// 9000): render.sh's OBJECT_STORE_* variables.
 	ObjectStoreNamespace string `json:"object_store_namespace"`
 	ObjectStoreCIDR      string `json:"object_store_cidr"`
-	ObjectStorePort      int    `json:"object_store_port"`
+	ObjectStorePort      int32  `json:"object_store_port"`
 	// ProxyPort is the port of egress_proxy.url.
-	ProxyPort int `json:"-"`
+	ProxyPort int32 `json:"-"`
 }
 
 func checkNoProxy(what string, xs []string) error {
@@ -548,7 +560,7 @@ func (c *Config) load() error {
 			return errors.New("network_policy needs egress_proxy")
 		}
 		u, _ := url.Parse(c.EgressProxy.URL)
-		np.ProxyPort, _ = strconv.Atoi(u.Port())
+		np.ProxyPort, _ = proxyPort(u) // checked with egress_proxy
 		if np.ServiceNamespace == "" {
 			return errors.New("network_policy.service_namespace is required")
 		}
@@ -557,6 +569,9 @@ func (c *Config) load() error {
 		}
 		if np.ObjectStorePort == 0 {
 			np.ObjectStorePort = 9000
+		}
+		if np.ObjectStorePort < 1 || np.ObjectStorePort > 65535 {
+			return errors.New("network_policy.object_store_port: 1 to 65535")
 		}
 	}
 	dbURL, err := readSecret(c.path(c.Database.URLFile), "database.url_file")

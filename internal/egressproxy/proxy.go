@@ -152,7 +152,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host, portStr, err := net.SplitHostPort(hostport)
-	port, perr := strconv.Atoi(portStr)
+	port16, perr := strconv.ParseUint(portStr, 10, 16)
+	port := int(port16)
 	if err != nil || perr != nil || host == "" {
 		d.reason = "bad target"
 		http.Error(w, "egress proxy: bad target", http.StatusBadRequest)
@@ -197,7 +198,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		forbid(w, d.host+" is not in the sandbox's network policy")
 		return
 	}
-	addrs, reason := p.check(r.Context(), d.host, port)
+	addrs, reason := p.check(r.Context(), d.host, uint16(port16))
 	if reason != "" {
 		d.reason = reason
 		forbid(w, d.host+": "+reason)
@@ -214,7 +215,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // check resolves host and refuses it when any of its addresses is blocked,
 // so a name pointing partly inside the cluster is refused whole. The
 // caller dials exactly these addresses.
-func (p *Proxy) check(ctx context.Context, host string, port int) ([]netip.AddrPort, string) {
+func (p *Proxy) check(ctx context.Context, host string, port uint16) ([]netip.AddrPort, string) {
 	ctx, cancel := context.WithTimeout(ctx, p.cfg.LookupWait)
 	defer cancel()
 	ips, err := p.cfg.Lookup(ctx, host)
@@ -226,7 +227,7 @@ func (p *Proxy) check(ctx context.Context, host string, port int) ([]netip.AddrP
 		if blocked(p.cfg.Blocked, ip) {
 			return nil, "resolves to a private or cluster address"
 		}
-		out = append(out, netip.AddrPortFrom(ip.Unmap(), uint16(port)))
+		out = append(out, netip.AddrPortFrom(ip.Unmap(), port))
 	}
 	// IPv4 first: clusters often have no IPv6 route out.
 	v4 := out[:0:0]
@@ -267,27 +268,27 @@ func (p *Proxy) tunnel(w http.ResponseWriter, r *http.Request, addrs []netip.Add
 	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
-		up.Close()
+		_ = up.Close()
 		http.Error(w, "egress proxy: cannot tunnel", http.StatusInternalServerError)
 		return "deny", "no hijack"
 	}
 	down, brw, err := hj.Hijack()
 	if err != nil {
-		up.Close()
+		_ = up.Close()
 		return "deny", "hijack failed"
 	}
 	_ = down.SetDeadline(time.Time{})
 	if _, err := io.WriteString(down, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
-		up.Close()
-		down.Close()
+		_ = up.Close()
+		_ = down.Close()
 		return "deny", "client gone"
 	}
 	// Bytes the client sent after the CONNECT header (a TLS ClientHello).
 	if n := brw.Reader.Buffered(); n > 0 {
 		b, _ := brw.Reader.Peek(n)
 		if _, err := up.Write(b); err != nil {
-			up.Close()
-			down.Close()
+			_ = up.Close()
+			_ = down.Close()
 			return "allow", "upstream write failed"
 		}
 	}
@@ -326,8 +327,8 @@ func (p *Proxy) splice(a, b net.Conn) {
 	go cp(a, b, done)
 	go cp(b, a, done)
 	<-done
-	a.Close()
-	b.Close()
+	_ = a.Close()
+	_ = b.Close()
 	<-done
 }
 

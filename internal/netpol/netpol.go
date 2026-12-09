@@ -48,8 +48,8 @@ func Base(np *config.NetworkPolicy) []networkingv1.NetworkPolicyEgressRule {
 	}
 }
 
-func port(proto corev1.Protocol, n int) networkingv1.NetworkPolicyPort {
-	p := intstr.FromInt32(int32(n))
+func port(proto corev1.Protocol, n int32) networkingv1.NetworkPolicyPort {
+	p := intstr.FromInt32(n)
 	return networkingv1.NetworkPolicyPort{Protocol: &proto, Port: &p}
 }
 

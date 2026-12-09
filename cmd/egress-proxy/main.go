@@ -34,7 +34,7 @@ func main() {
 		if err != nil {
 			os.Exit(1)
 		}
-		c.Close()
+		_ = c.Close()
 		os.Exit(0)
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
