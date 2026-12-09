@@ -394,6 +394,15 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 		writeErr(w, code, kind, msg)
 		return
 	}
+	res := workloadResources(rt)
+	if err := checkResources("resourceLimits", req.ResourceLimits, sdkDefaultLimits, res.Limits, rt.Name); err != nil {
+		bad(err.Error())
+		return
+	}
+	if err := checkResources("resourceRequests", req.ResourceRequests, nil, res.Requests, rt.Name); err != nil {
+		bad(err.Error())
+		return
+	}
 	egress, err := parseEgress(req.NetworkPolicy, rt.Egress)
 	if err != nil {
 		bad(err.Error())

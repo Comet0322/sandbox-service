@@ -85,6 +85,10 @@ the rollout (docs/DEPLOYMENT.md "Upgrading from v0.3.0").
   ignored). Absent, `[]` and the SDKs' default `["tail","-f","/dev/null"]`
   still mean the runtime's own. Another `image.uri` without
   `image_override` gets 403.
+- A create whose `resourceLimits` or `resourceRequests` differ from the
+  runtime workload container's gets 400 (they were ignored). Absent, `{}`
+  and the SDKs' default limits `{"cpu":"1","memory":"2Gi"}` still mean
+  the runtime's own; an unknown key gets 400.
 - With `egress_proxy` set, every pod has proxy env: a workload host that
   is not in `no_proxy` goes to the proxy and is refused unless the sandbox
   names it. List each runtime's infra hosts (the manager, the OMA control

@@ -17,6 +17,7 @@ ignored. This is v0.4.0 (plan: `.scratch/egress-and-image/plan.md`).
 - PR1d `beb5ec1`: NetworkPolicies allow only DNS, the object store, the proxy and infra; the service watches them and marks a runtime unhealthy (503) when a policy allows more.
 - PR2b `f5b9c95`: image and entrypoint override for `image_override` clients (migration 0006).
 - Dev and deploy: `7141a72`, `fe0f300`, `acff1a0`, `92c512b` (the proxy is its own app), plans and evidence.
+- `resourceLimits`/`resourceRequests` that differ from the runtime's get 400 (the SDKs' default limits are exempt).
 - Release prep: credscan renames (`26880d5`), gosec fixes and port range checks (`5da8bc4`), CHANGELOG, DEPLOYMENT, RELEASE, upgrade evidence.
 
 ## Scope
@@ -28,7 +29,7 @@ sandbox can reach) and **PR2b** (callers run their own code). Keep
 ## Blast Radius
 
 Breaking: `render.sh` refuses `EXTRA_EGRESS_FILE`; another entrypoint is
-400; every pod gets proxy env, so each runtime's infra hosts must be in its
+400; other `resourceLimits`/`resourceRequests` are 400; every pod gets proxy env, so each runtime's infra hosts must be in its
 `no_proxy`; the Role gains NetworkPolicy `get/list/watch`. Migrations 0005
 and 0006: no rollback by image alone (CHANGELOG "Deploying").
 

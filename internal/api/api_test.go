@@ -29,6 +29,9 @@ spec:
     - name: work
       image: example/work:1
       command: ["tail", "-f", "/dev/null"]
+      resources:
+        limits: {cpu: 500m, memory: 1Gi, ephemeral-storage: 4Gi}
+        requests: {cpu: 250m, memory: 512Mi}
 `
 
 // engine is the engine as the API sees it: live says whether a pod is

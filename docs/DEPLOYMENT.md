@@ -398,6 +398,13 @@ CHANGELOG). Where it differs:
 - With an image of its own, `entrypoint` is required (OpenSandbox's rule)
   and taken literally, the SDKs' default included. `GET` returns the image
   and entrypoint the sandbox runs.
+- A create's `resourceLimits` and `resourceRequests` must be the runtime
+  workload container's: each value given must equal (as a Kubernetes
+  quantity) the template's limit or request for that resource, else 400;
+  a sandbox always gets its runtime's resources. Keys: `cpu`, `memory`,
+  `gpu` (`nvidia.com/gpu`), `disk`/`storage`/`ephemeral-storage`
+  (`ephemeral-storage`); any other key gets 400. Absent, `{}` and the
+  SDKs' default limits `{"cpu":"1","memory":"2Gi"}` count as none.
 - What the service does not implement (templates, volumes, network policy,
   credential vault, platform, lifecycle hooks) is refused with 400, never
   ignored; `use_server_proxy` and signed endpoints too.
