@@ -342,9 +342,15 @@ CHANGELOG). Where it differs:
   refuse anything else.
 - A snapshot carries `extensions` (`runtime`, `sizeBytes`, `expiresAt`),
   though the spec's Snapshot has no such property. The SDKs ignore it.
-- A create's `entrypoint` must be the runtime's. Absent, `[]` and the
-  SDKs' default `["tail","-f","/dev/null"]` count as not given, and the
-  runtime's entrypoint runs; any other gets 400.
+- A create's `image.uri` and `entrypoint` must be the runtime's, unless
+  the client has `image_override` (see [Image override](#image-override)).
+  Absent, `[]` and the SDKs' default `["tail","-f","/dev/null"]` count as
+  no entrypoint, and the runtime's runs; another entrypoint gets 400,
+  another image 403. `image.auth` is refused (400): pulls use the
+  template's `imagePullSecrets`.
+- With an image of its own, `entrypoint` is required (OpenSandbox's rule)
+  and taken literally, the SDKs' default included. `GET` returns the image
+  and entrypoint the sandbox runs.
 - What the service does not implement (templates, volumes, network policy,
   credential vault, platform, lifecycle hooks) is refused with 400, never
   ignored; `use_server_proxy` and signed endpoints too.
@@ -460,6 +466,42 @@ A sandbox reaches the internet only through the egress proxy
 internet: a sandbox can leak data in DNS queries for a domain whose
 nameserver someone watches. It is not closed here; restrict DNS forwarding
 (a CoreDNS policy, an egress DNS filter) if that matters to you.
+
+## Image override
+
+A client with `image_override: true` may create with its own `image.uri`
+and `entrypoint`. Keep it off until the [egress](#egress) NetworkPolicies
+are in place: the image is the caller's code.
+
+- **Allowlist.** `registries` in `config.yaml` lists the registry hosts an
+  image may come from (`docker.io`, `ghcr.io`, `registry.example:5000`). An
+  image with no host, `index.docker.io` or `registry-1.docker.io` is
+  `docker.io`. Tags and digests are both accepted. Another registry gets
+  400. A client with `image_override` needs `registries`.
+- **Refusals.** Another image or entrypoint without the flag: 403 (an
+  entrypoint alone: 400, as before). With the flag: an image off the list,
+  `image.auth`, or an image of its own without an entrypoint: 400. An
+  entrypoint alone, with the flag, runs the runtime's image as the same
+  fresh container described below.
+- **What the pod keeps.** A new workload container, under the template
+  workload's name: the image, `command` = the entrypoint, no `args` (the
+  image's `CMD` would follow it otherwise), the template workload's
+  `resources`, the service's restricted `securityContext` (the runtime's
+  UID, read-only root), `/tmp` as a 1 GiB emptyDir, the snapshot volume at
+  its usual path, the credential env, the egress proxy env, and execd (as
+  a sidecar, or wrapping the entrypoint with `execd: workload`). The pod's
+  own settings stay: labels, owner, `securityContext`, `imagePullSecrets`,
+  service account, scheduling.
+- **What it drops.** The template workload's env, mounts, ports, probes and
+  args; every other template container (sidecars); the template's init
+  containers; every template volume but the snapshot's. Gateway ports still
+  follow the runtime's `ports`.
+- **No warm pool.** Such a sandbox always starts a new pod (pull included,
+  unless the image is on the node) and its pod never counts as warm.
+- **Resume.** A resume runs the recorded image and entrypoint and checks
+  the allowlist again. An image whose registry has left it does not start:
+  the sandbox goes back to Paused with reason `IMAGE_NOT_ALLOWED`, as any
+  failed resume does.
 
 ## Istio
 

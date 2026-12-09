@@ -86,6 +86,7 @@ func newServerWith(t *testing.T, st *store.Store, runtimeYAML string, eng Engine
 	w("sk", "secret")
 	w("key-a", clientKey)
 	w("key-r", resolverKey)
+	w("key-f", overrideKey)
 	w("pod.yaml", template)
 	w("config.yaml", `instance: test
 gateway_host: gw.example:8081
@@ -94,8 +95,10 @@ secrets: {master_key_file: master, payload_key_file: payload}
 object_store: {endpoint: minio:9000, bucket: snaps, access_key_file: ak, secret_key_file: sk}
 execd: {image: example/execd:1}
 namespaces: [{name: a}]
+registries: [docker.io]
 clients:
   a: {key_file: key-a, runtimes: [r1], default_runtime: r1}
+  f: {key_file: key-f, runtimes: [r1], default_runtime: r1, image_override: true}
   r: {key_file: key-r, resolver: true}
 runtimes_version: 1
 runtimes:
@@ -116,13 +119,20 @@ runtimes:
 
 func do(t *testing.T, h http.Handler, method, path string, body any) (int, []byte) {
 	t.Helper()
+	return doAs(t, h, clientKey, method, path, body)
+}
+
+const overrideKey = "client-f-key-0123456789"
+
+func doAs(t *testing.T, h http.Handler, key, method, path string, body any) (int, []byte) {
+	t.Helper()
 	var rd io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
 		rd = bytes.NewReader(b)
 	}
 	req := httptest.NewRequest(method, path, rd)
-	req.Header.Set("OPEN-SANDBOX-API-KEY", clientKey)
+	req.Header.Set("OPEN-SANDBOX-API-KEY", key)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec.Code, rec.Body.Bytes()

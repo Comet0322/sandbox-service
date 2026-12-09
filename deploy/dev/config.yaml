@@ -26,9 +26,13 @@ namespaces:
   - {name: sbx-c}
   - {name: sbx-a, soft_cap: 4, owner: deployment/sandbox-pods}
   - {name: sbx-b, owner: deployment/sandbox-pods}
+# Where an image_override client's images may come from.
+registries: [docker.io]
 clients:
   e2e: {key_file: /etc/sandbox-service-secrets/client-e2e, runtimes: [generic, generic-cold], default_runtime: generic}
-  e2e-other: {key_file: /etc/sandbox-service-secrets/client-e2e-other, runtimes: [generic]}
+  # image_override: dev has the egress NetworkPolicies, so this client may
+  # run its own images (e2e stays without, for the refusals).
+  e2e-other: {key_file: /etc/sandbox-service-secrets/client-e2e-other, runtimes: [generic], image_override: true}
   oma: {key_file: /etc/sandbox-service-secrets/client-oma, runtimes: [oma]}
   manager: {key_file: /etc/sandbox-service-secrets/client-manager, runtimes: [multica], default_runtime: multica}
   resolver: {key_file: /etc/sandbox-service-secrets/client-resolver, resolver: true, resolve_runtimes: [generic, oma]}

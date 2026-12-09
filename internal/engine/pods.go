@@ -179,8 +179,9 @@ func (e *Engine) place(rt *config.Runtime, pods []*store.Pod, skip map[string]bo
 	return "", fmt.Errorf("%w: %s", errNoRoom, strings.Join(why, "; "))
 }
 
-// newPod creates a pod of the runtime, for a sandbox or warm (sandbox "").
-func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string, gen int, restoreSnap, restoreKey string) (*store.Pod, error) {
+// newPod creates a pod of the runtime, for a sandbox or warm (sandbox ""),
+// with the sandbox's own workload when override is set.
+func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string, gen int, restoreSnap, restoreKey string, override *kube.Workload) (*store.Pod, error) {
 	all, err := e.st.Pods(ctx)
 	if err != nil {
 		return nil, err
@@ -228,7 +229,7 @@ func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string,
 		if err := e.st.InsertPod(ctx, p); err != nil {
 			return nil, err
 		}
-		pd := e.kc.Render(e.cfg, rt, e.keys, kube.PodSpec{Name: p.Name, Namespace: ns, RestoreURL: restoreURL})
+		pd := e.kc.Render(e.cfg, rt, e.keys, kube.PodSpec{Name: p.Name, Namespace: ns, RestoreURL: restoreURL, Override: override})
 		err = e.kc.Create(ctx, pd)
 		if err == nil {
 			e.audit("pod created", "pod", p.Name, "namespace", ns, "runtime", rt.Name, "sandbox", sandbox, "restore", restoreKey != "")
@@ -350,7 +351,7 @@ func (e *Engine) topUpWarm(ctx context.Context) error {
 				plan.create = max(room, 0)
 			}
 			for range plan.create {
-				if _, err := e.newPod(ctx, rt, "", 0, "", ""); err != nil {
+				if _, err := e.newPod(ctx, rt, "", 0, "", "", nil); err != nil {
 					if !errors.Is(err, errNoRoom) {
 						return err
 					}

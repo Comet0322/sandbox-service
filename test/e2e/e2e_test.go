@@ -282,7 +282,7 @@ func TestCreateValidation(t *testing.T) {
 		body map[string]any
 		code int
 	}{
-		"other image":      {map[string]any{"image": map[string]string{"uri": "evil:latest"}}, 400},
+		"other image":      {map[string]any{"image": map[string]string{"uri": "evil:latest"}}, 403},
 		"volumes":          {map[string]any{"volumes": []any{map[string]any{"name": "v"}}}, 400},
 		"network policy":   {map[string]any{"networkPolicy": map[string]any{"defaultAction": "allow"}}, 400},
 		"other entrypoint": {map[string]any{"entrypoint": []string{"sleep", "1"}}, 400},

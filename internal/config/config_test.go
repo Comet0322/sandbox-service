@@ -317,3 +317,34 @@ func TestInfraEgressAndNetworkPolicy(t *testing.T) {
 		t.Fatalf("network_policy %+v", p)
 	}
 }
+
+func TestRegistryOf(t *testing.T) {
+	c := &Config{Registries: []string{"docker.io", "ghcr.io", "registry.example:5000"}}
+	cases := []struct {
+		image, registry string
+		allowed         bool
+	}{
+		{"python:3.12-alpine", "docker.io", true},
+		{"library/python", "docker.io", true},
+		{"docker.io/library/python:3.12", "docker.io", true},
+		{"index.docker.io/library/python", "docker.io", true},
+		{"Docker.IO/library/python", "docker.io", true},
+		{"python@sha256:" + strings.Repeat("a", 64), "docker.io", true},
+		{"ghcr.io/org/img:1", "ghcr.io", true},
+		{"registry.example:5000/img", "registry.example:5000", true},
+		{"registry.example/img", "registry.example", false},
+		{"localhost/img", "localhost", false},
+		{"quay.io/org/img", "quay.io", false},
+		{"evil.io/docker.io/python", "evil.io", false},
+		{"https://ghcr.io/org/img", "https:", false},
+		{"", "docker.io", false},
+	}
+	for _, tc := range cases {
+		if got := RegistryOf(tc.image); got != tc.registry {
+			t.Errorf("RegistryOf(%q) = %q, want %q", tc.image, got, tc.registry)
+		}
+		if got := c.ImageAllowed(tc.image); got != tc.allowed {
+			t.Errorf("ImageAllowed(%q) = %v, want %v", tc.image, got, tc.allowed)
+		}
+	}
+}

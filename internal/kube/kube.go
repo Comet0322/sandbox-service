@@ -253,6 +253,15 @@ type PodSpec struct {
 	// RestoreURL, when set, is a presigned GET of the snapshot the restore
 	// init container unpacks before the workload starts.
 	RestoreURL string
+	// Override, when set, replaces the template's workload container with
+	// one of the sandbox's own.
+	Override *Workload
+}
+
+// Workload is a sandbox's own workload container: its image and command.
+type Workload struct {
+	Image   string
+	Command []string
 }
 
 // PodLabels are the labels of every pod of the runtime: its template's and
@@ -269,9 +278,15 @@ func PodLabels(instance string, rt *config.Runtime) map[string]string {
 
 // Render builds a pod of the runtime: the operator's template, plus the
 // service's labels, owner, execd container, restore init container and
-// credential.
+// credential. With an override, the template keeps only its pod settings:
+// see overrideWorkload.
 func (c *Client) Render(cfg *config.Config, rt *config.Runtime, keys *secret.Keys, ps PodSpec) *corev1.Pod {
 	pd := rt.Pod.DeepCopy()
+	wi := rt.Workload
+	if ps.Override != nil {
+		overrideWorkload(rt, pd, *ps.Override)
+		wi = 0
+	}
 	pd.TypeMeta = metav1.TypeMeta{}
 	pd.Name, pd.Namespace = ps.Name, ps.Namespace
 	pd.GenerateName = ""
@@ -304,7 +319,7 @@ func (c *Client) Render(cfg *config.Config, rt *config.Runtime, keys *secret.Key
 		}
 	}
 	if rt.Proxy != nil {
-		w := &s.Containers[rt.Workload]
+		w := &s.Containers[wi]
 		w.Env = withProxyEnv(w.Env, rt, keys.Egress(ps.Name))
 	}
 
@@ -321,7 +336,7 @@ func (c *Client) Render(cfg *config.Config, rt *config.Runtime, keys *secret.Key
 	sc := securityContext(rt)
 	verifier := corev1.EnvVar{Name: "EXECD_ACCESS_TOKEN", Value: keys.BootstrapVerifier(ps.Name)}
 	if rt.InWorkload() {
-		injectExecd(cfg, rt, pd, verifier, sc)
+		injectExecd(rt, &s.Containers[wi], s, verifier, sc)
 	}
 	port := int32(rt.ServicePort(rt.ExecdSpec.Port))
 	s.Containers = append(s.Containers, corev1.Container{
@@ -401,8 +416,7 @@ const ExecdDir = "/opt/sandbox-execd"
 // workload's own command as its entrypoint, at once or (start: on_bind) when
 // a sandbox binds the pod, with the bind's env. The entrypoint's exit ends
 // the container.
-func injectExecd(cfg *config.Config, rt *config.Runtime, pd *corev1.Pod, verifier corev1.EnvVar, sc *corev1.SecurityContext) {
-	s := &pd.Spec
+func injectExecd(rt *config.Runtime, w *corev1.Container, s *corev1.PodSpec, verifier corev1.EnvVar, sc *corev1.SecurityContext) {
 	s.Volumes = append(s.Volumes, corev1.Volume{Name: config.ExecdBinVolume,
 		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
 	mount := corev1.VolumeMount{Name: config.ExecdBinVolume, MountPath: ExecdDir}
@@ -418,7 +432,6 @@ func injectExecd(cfg *config.Config, rt *config.Runtime, pd *corev1.Pod, verifie
 		SecurityContext: sc,
 		VolumeMounts:    []corev1.VolumeMount{mount},
 	}}, s.InitContainers...)
-	w := &s.Containers[rt.Workload]
 	port := rt.ExecdSpec.Port
 	orig := append(append([]string{}, w.Command...), w.Args...)
 	args := []string{ExecdDir + "/execd", "--init", "--init-auth", "--port", strconv.Itoa(port)}
@@ -445,6 +458,39 @@ func injectExecd(cfg *config.Config, rt *config.Runtime, pd *corev1.Pod, verifie
 		w.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/ping", Port: intstr.FromInt32(int32(port))}},
 			PeriodSeconds: 2, TimeoutSeconds: 2}
 	}
+}
+
+// WorkloadTmpVolume is an override workload's /tmp: its root is read-only.
+const WorkloadTmpVolume = "workload-tmp"
+
+// overrideWorkload replaces the template's containers with one new workload
+// container, under the template workload's name and resources: the
+// sandbox's image, its entrypoint as the command, no args (the image's CMD
+// would otherwise follow it), and none of the template's env, mounts,
+// ports or probes. The template's sidecars, init containers and volumes go,
+// except the snapshot volume, which is mounted where the runtime keeps it.
+// Pod settings (security context, pull secrets, service account,
+// scheduling) stay.
+func overrideWorkload(rt *config.Runtime, pd *corev1.Pod, o Workload) {
+	s := &pd.Spec
+	t := s.Containers[rt.Workload]
+	w := corev1.Container{Name: t.Name, Image: o.Image, Command: slices.Clone(o.Command), Resources: t.Resources,
+		SecurityContext: securityContext(rt),
+		VolumeMounts:    []corev1.VolumeMount{{Name: WorkloadTmpVolume, MountPath: "/tmp"}}}
+	var vols []corev1.Volume
+	if rt.Snapshot != nil {
+		w.VolumeMounts = append(w.VolumeMounts, corev1.VolumeMount{Name: rt.Snapshot.Volume, MountPath: rt.SnapshotMount})
+		for _, v := range s.Volumes {
+			if v.Name == rt.Snapshot.Volume {
+				vols = append(vols, v)
+			}
+		}
+	}
+	size := resource.MustParse("1Gi")
+	s.Volumes = append(vols, corev1.Volume{Name: WorkloadTmpVolume,
+		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: &size}}})
+	s.Containers = []corev1.Container{w}
+	s.InitContainers = nil
 }
 
 func securityContext(rt *config.Runtime) *corev1.SecurityContext {

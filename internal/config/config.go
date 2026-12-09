@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -90,9 +91,12 @@ type Config struct {
 	// the object store, the egress proxy and its infra_egress is unhealthy.
 	// It repeats what deploy/namespace/render.sh was given. Needs
 	// egress_proxy.
-	NetworkPolicy *NetworkPolicy     `json:"network_policy"`
-	Namespaces    []*Namespace       `json:"namespaces"`
-	Clients       map[string]*Client `json:"clients"`
+	NetworkPolicy *NetworkPolicy `json:"network_policy"`
+	// Registries are the registry hosts an image_override client's image
+	// may come from ("docker.io", "ghcr.io", "registry.example:5000").
+	Registries []string           `json:"registries"`
+	Namespaces []*Namespace       `json:"namespaces"`
+	Clients    map[string]*Client `json:"clients"`
 	// RuntimesVersion numbers this file's runtimes and execd. They are not
 	// what runs: control stores them in Postgres when the number is higher
 	// than the stored one, and every replica runs on the newest stored set
@@ -209,7 +213,12 @@ type Client struct {
 	// empty, it resolves every runtime. A gateway that fronts OMA's
 	// sandboxes alone should name only that runtime.
 	ResolveRuntimes []string `json:"resolve_runtimes"`
-	KeyHash         [32]byte `json:"-"`
+	// ImageOverride lets the client create with its own image.uri and
+	// entrypoint: the pod gets a new workload container with only the
+	// service's layer, never a warm pod. The image's registry must be in
+	// registries.
+	ImageOverride bool     `json:"image_override"`
+	KeyHash       [32]byte `json:"-"`
 }
 
 // Runtime is one kind of sandbox.
@@ -617,6 +626,13 @@ func (c *Config) load() error {
 	if err := checkRuntimes(c.Runtimes, c.Namespaces); err != nil {
 		return err
 	}
+	for i, r := range c.Registries {
+		h := normalRegistry(r)
+		if h == "" || strings.ContainsAny(h, "/@ ") {
+			return fmt.Errorf("registries: %q is not a registry host", r)
+		}
+		c.Registries[i] = h
+	}
 	if len(c.Clients) == 0 {
 		return errors.New("at least one client is required")
 	}
@@ -644,6 +660,9 @@ func (c *Config) load() error {
 				}
 			}
 			continue
+		}
+		if cl.ImageOverride && len(c.Registries) == 0 {
+			return fmt.Errorf("client %s: image_override needs registries", name)
 		}
 		if len(cl.ResolveRuntimes) > 0 {
 			return fmt.Errorf("client %s: resolve_runtimes is for a resolver", name)
@@ -1036,4 +1055,32 @@ func (c *Config) ClientByKey(key string) (string, *Client) {
 		}
 	}
 	return "", nil
+}
+
+// RegistryOf is the registry host of an image reference, as Docker reads
+// one: the first path component when it has a dot or a port or is
+// localhost, else Docker Hub. Docker Hub's names all become docker.io.
+func RegistryOf(image string) string {
+	first, _, ok := strings.Cut(image, "/")
+	if !ok || (!strings.ContainsAny(first, ".:") && first != "localhost") {
+		return "docker.io"
+	}
+	return normalRegistry(first)
+}
+
+func normalRegistry(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "index.docker.io" || h == "registry-1.docker.io" {
+		return "docker.io"
+	}
+	return h
+}
+
+// ImageAllowed reports whether image may run as an override: a plain
+// reference (a tag or a digest) from one of the registries.
+func (c *Config) ImageAllowed(image string) bool {
+	if image == "" || strings.ContainsAny(image, " \t\n") || strings.Contains(image, "://") {
+		return false
+	}
+	return slices.Contains(c.Registries, RegistryOf(image))
 }

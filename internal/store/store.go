@@ -167,7 +167,10 @@ type Sandbox struct {
 	AutoPause       bool
 	// EgressDomains are the domains the sandbox may reach (lower case, no
 	// trailing dot; "*.a.com" for any subdomain of a.com). Empty reaches none.
-	EgressDomains  []string
+	EgressDomains []string
+	// Image, when set, is what the workload container runs instead of the
+	// runtime's.
+	Image          *WorkloadImage
 	CreatedAt      time.Time
 	ExpiresAt      *time.Time
 	PausedAt       *time.Time
@@ -179,18 +182,25 @@ type Sandbox struct {
 	Lease string
 }
 
+// WorkloadImage is a sandbox's own workload: URI "" is the runtime's image
+// with this entrypoint.
+type WorkloadImage struct {
+	URI        string   `json:"uri,omitempty"`
+	Entrypoint []string `json:"entrypoint"`
+}
+
 const sandboxCols = `id, client, runtime, state, reason, message, metadata, env_sealed, idle_policy,
 	renewal_policy, coalesce(restore_snapshot, ''), generation, coalesce(pod, ''), coalesce(namespace, ''),
 	coalesce(pod_ip, ''), attempts, auto_pause, created_at, expires_at, paused_at, transition_at,
-	last_activity_at, renewed_at, ended_at, egress_domains`
+	last_activity_at, renewed_at, ended_at, egress_domains, image`
 
 func scanSandbox(row pgx.Row) (*Sandbox, error) {
 	var sb Sandbox
-	var meta, idle, renew, egress []byte
+	var meta, idle, renew, egress, image []byte
 	err := row.Scan(&sb.ID, &sb.Client, &sb.Runtime, &sb.State, &sb.Reason, &sb.Message, &meta, &sb.EnvSealed,
 		&idle, &renew, &sb.RestoreSnapshot, &sb.Generation, &sb.Pod, &sb.Namespace, &sb.PodIP, &sb.Attempts,
 		&sb.AutoPause, &sb.CreatedAt, &sb.ExpiresAt, &sb.PausedAt, &sb.TransitionAt, &sb.LastActivityAt,
-		&sb.RenewedAt, &sb.EndedAt, &egress)
+		&sb.RenewedAt, &sb.EndedAt, &egress, &image)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -201,6 +211,10 @@ func scanSandbox(row pgx.Row) (*Sandbox, error) {
 	_ = json.Unmarshal(meta, &sb.Metadata)
 	sb.EgressDomains = []string{}
 	_ = json.Unmarshal(egress, &sb.EgressDomains)
+	if len(image) > 0 && string(image) != "null" {
+		sb.Image = &WorkloadImage{}
+		_ = json.Unmarshal(image, sb.Image)
+	}
 	if len(idle) > 0 && string(idle) != "null" {
 		sb.IdlePolicy = &IdlePolicy{}
 		_ = json.Unmarshal(idle, sb.IdlePolicy)
@@ -241,11 +255,11 @@ func (s *Store) InsertSandbox(ctx context.Context, sb *Sandbox, idemKey string) 
 		egress, _ := json.Marshal(append([]string{}, sb.EgressDomains...))
 		_, err := tx.Exec(ctx, `INSERT INTO sandboxes (id, client, runtime, state, reason, message, metadata, env_sealed,
 			idle_policy, renewal_policy, restore_snapshot, generation, created_at, expires_at, transition_at, last_activity_at,
-			egress_domains)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,nullif($11,''),0,$12,$13,$12,$12,$14)`,
+			egress_domains, image)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,nullif($11,''),0,$12,$13,$12,$12,$14,$15)`,
 			sb.ID, sb.Client, sb.Runtime, sb.State, sb.Reason, sb.Message, meta, sb.EnvSealed,
 			jsonOrNil(sb.IdlePolicy, sb.IdlePolicy == nil), jsonOrNil(sb.RenewalPolicy, sb.RenewalPolicy == nil),
-			sb.RestoreSnapshot, sb.CreatedAt, sb.ExpiresAt, egress)
+			sb.RestoreSnapshot, sb.CreatedAt, sb.ExpiresAt, egress, jsonOrNil(sb.Image, sb.Image == nil))
 		if err != nil {
 			return err
 		}

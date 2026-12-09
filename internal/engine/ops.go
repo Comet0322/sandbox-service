@@ -27,6 +27,7 @@ const (
 	ReasonNoCapacity    = "NO_CAPACITY"
 	ReasonDeleted       = "DELETED"
 	ReasonRuntimeGone   = "RUNTIME_REMOVED"
+	ReasonImageRefused  = "IMAGE_NOT_ALLOWED"
 )
 
 // work takes one sandbox in flight as far as it goes.
@@ -75,6 +76,16 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		}
 		restoreKey = sn.ObjectKey
 	}
+	var override *kube.Workload
+	if sb.Image != nil {
+		override = &kube.Workload{Image: sb.Image.URI, Command: sb.Image.Entrypoint}
+		if override.Image == "" {
+			override.Image = rt.Image()
+		} else if sb.Pod == "" && !e.cfg.ImageAllowed(override.Image) {
+			return e.giveUp(ctx, sb, resume, ReasonImageRefused,
+				"the image "+override.Image+" is not from a registry in the service's registries")
+		}
+	}
 	deadline := time.Now().Add(rt.StartTimeoutOr() + 30*time.Second)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -83,14 +94,16 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		if sb.Pod == "" {
 			var p *store.Pod
 			var err error
-			if restoreKey == "" {
+			// A warm pod runs the runtime's workload: a sandbox with its own
+			// never takes one.
+			if restoreKey == "" && override == nil {
 				p, err = e.st.ClaimWarmPod(ctx, rt.Name, rt.Hash, sb.ID, gen)
 				if err != nil {
 					return err
 				}
 			}
 			if p == nil {
-				p, err = e.newPod(ctx, rt, sb.ID, gen, sb.RestoreSnapshot, restoreKey)
+				p, err = e.newPod(ctx, rt, sb.ID, gen, sb.RestoreSnapshot, restoreKey, override)
 				if errors.Is(err, errNoRoom) {
 					if time.Now().After(deadline) {
 						return e.giveUp(ctx, sb, resume, ReasonNoCapacity, err.Error())

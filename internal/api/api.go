@@ -180,6 +180,12 @@ func (s *Server) sandboxJSON(sb *store.Sandbox, withCredential bool) sandboxJSON
 	if rt != nil {
 		out.Image = &imageSpec{URI: rt.Image()}
 		out.Entrypoint = rt.Entrypoint()
+		if sb.Image != nil {
+			out.Entrypoint = sb.Image.Entrypoint
+			if sb.Image.URI != "" {
+				out.Image.URI = sb.Image.URI
+			}
+		}
 		if withCredential && rt.Credential != nil && sb.Pod != "" && (sb.State == store.Running || sb.State == store.Pending || sb.State == store.Resuming) {
 			out.Extensions["credential"] = s.keys.Credential(sb.Pod)
 		}
@@ -299,7 +305,10 @@ func (s *Server) internal(w http.ResponseWriter, what string, err error) {
 // ---- create -----------------------------------------------------------------
 
 type createRequest struct {
-	Image            *imageSpec        `json:"image"`
+	Image *struct {
+		URI  string          `json:"uri"`
+		Auth json.RawMessage `json:"auth"`
+	} `json:"image"`
 	SnapshotID       string            `json:"snapshotId"`
 	TemplateID       string            `json:"templateId"`
 	Platform         json.RawMessage   `json:"platform"`
@@ -375,11 +384,14 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 	case req.Lifecycle != nil && (present(req.Lifecycle.PreStart) || present(req.Lifecycle.Periodic)):
 		bad("lifecycle hooks are not supported")
 		return
-	case req.Image != nil && req.Image.URI != "" && req.Image.URI != rt.Image():
-		bad(fmt.Sprintf("image %s is not the image of runtime %s (%s)", req.Image.URI, rt.Name, rt.Image()))
-		return
-	case otherEntrypoint(req.Entrypoint, rt.Entrypoint()):
-		bad(fmt.Sprintf("entrypoint %q is not the entrypoint of runtime %s (%q)", req.Entrypoint, rt.Name, rt.Entrypoint()))
+	}
+	image, code, msg := s.workloadImage(&req, rt, cl)
+	if code != 0 {
+		kind := "INVALID_REQUEST"
+		if code == http.StatusForbidden {
+			kind = "FORBIDDEN"
+		}
+		writeErr(w, code, kind, msg)
 		return
 	}
 	egress, err := parseEgress(req.NetworkPolicy, rt.Egress)
@@ -392,7 +404,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 	}
 	now := s.now()
 	sb := &store.Sandbox{ID: "sbx" + secret.RandomID(12), Client: client, Runtime: rt.Name, State: store.Pending,
-		Metadata: req.Metadata, EgressDomains: egress, CreatedAt: now, TransitionAt: now, LastActivityAt: now}
+		Metadata: req.Metadata, EgressDomains: egress, Image: image, CreatedAt: now, TransitionAt: now, LastActivityAt: now}
 	if sb.Metadata == nil {
 		sb.Metadata = map[string]string{}
 	}
@@ -486,6 +498,37 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 	s.log.Info("sandbox requested", "audit", true, "sandbox", sb.ID, "client", client, "runtime", rt.Name, "restore", sb.RestoreSnapshot)
 	s.eng.Nudge()
 	writeJSON(w, http.StatusAccepted, s.sandboxJSON(got, true))
+}
+
+// workloadImage reads a create's image and entrypoint: nil runs the
+// runtime's workload. Another image, or another entrypoint, needs a client
+// with image_override (403), except that an entrypoint alone stays PR0's
+// 400 for a client without it. An image of its own needs an entrypoint
+// (OpenSandbox's rule), taken literally, SDK default included; an
+// entrypoint alone runs the runtime's image. The code is 0 when the
+// request is acceptable.
+func (s *Server) workloadImage(req *createRequest, rt *config.Runtime, cl *config.Client) (*store.WorkloadImage, int, string) {
+	uri := ""
+	if req.Image != nil && req.Image.URI != rt.Image() {
+		uri = req.Image.URI
+	}
+	switch {
+	case uri != "" && !cl.ImageOverride:
+		return nil, http.StatusForbidden, fmt.Sprintf("image %s is not the image of runtime %s (%s), and this client may not override it", uri, rt.Name, rt.Image())
+	case uri == "" && otherEntrypoint(req.Entrypoint, rt.Entrypoint()) && !cl.ImageOverride:
+		return nil, http.StatusBadRequest, fmt.Sprintf("entrypoint %q is not the entrypoint of runtime %s (%q)", req.Entrypoint, rt.Name, rt.Entrypoint())
+	case req.Image != nil && present(req.Image.Auth):
+		return nil, http.StatusBadRequest, "image.auth is not supported: images are pulled with the runtime's pull secrets"
+	case uri != "" && !s.cfg.ImageAllowed(uri):
+		return nil, http.StatusBadRequest, fmt.Sprintf("image %s: registry %s is not allowed (registries: %s)", uri, config.RegistryOf(uri), strings.Join(s.cfg.Registries, ", "))
+	case uri != "" && len(req.Entrypoint) == 0:
+		return nil, http.StatusBadRequest, "entrypoint is required with an image of the sandbox's own"
+	case uri != "":
+		return &store.WorkloadImage{URI: uri, Entrypoint: req.Entrypoint}, 0, ""
+	case otherEntrypoint(req.Entrypoint, rt.Entrypoint()):
+		return &store.WorkloadImage{Entrypoint: req.Entrypoint}, 0, ""
+	}
+	return nil, 0, ""
 }
 
 // healthy refuses with 503 a new sandbox pod of an unhealthy runtime.
