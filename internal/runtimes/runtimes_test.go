@@ -185,15 +185,16 @@ func TestNewerFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc, _ := c.RuntimeSet().Document()
-	future := strings.Replace(strings.Replace(string(doc), `"format":1`, `"format":2`, 1), `"version":1`, `"version":2`, 1)
-	if _, _, err := st.PublishRuntimeSet(ctx, &store.RuntimeSetRow{Version: 2, Format: 2, Digest: "d", Document: []byte(future), WrittenBy: "newer"}); err != nil {
+	newer := config.RuntimeSetFormat + 1
+	future := strings.Replace(strings.Replace(string(doc), `"format":1`, fmt.Sprintf(`"format":%d`, newer), 1), `"version":1`, `"version":2`, 1)
+	if _, _, err := st.PublishRuntimeSet(ctx, &store.RuntimeSetRow{Version: 2, Format: newer, Digest: "d", Document: []byte(future), WrittenBy: "newer"}); err != nil {
 		t.Fatal(err)
 	}
 	src := New(st, c.Namespaces, quiet, nil)
 	if err := src.Wait(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if s := src.Status(); s.Version != 1 || s.Newest != 2 || !strings.Contains(s.Behind, "format 2") {
+	if s := src.Status(); s.Version != 1 || s.Newest != 2 || !strings.Contains(s.Behind, fmt.Sprintf("format %d", newer)) {
 		t.Fatalf("status %+v", s)
 	}
 }
