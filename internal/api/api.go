@@ -27,6 +27,16 @@ import (
 const sdkEgressPort = 18080
 
 // RouteTicketHeader carries the gateway's route token.
+// sdkDefaultEntrypoint is what OpenSandbox's SDKs send when the caller gives
+// none, so it counts as no entrypoint, like an absent or empty one.
+var sdkDefaultEntrypoint = []string{"tail", "-f", "/dev/null"}
+
+// otherEntrypoint reports whether a create asks for an entrypoint the
+// runtime would not run.
+func otherEntrypoint(asked, runtime []string) bool {
+	return len(asked) > 0 && !slices.Equal(asked, sdkDefaultEntrypoint) && !slices.Equal(asked, runtime)
+}
+
 const RouteTicketHeader = "Sandbox-Route-Token"
 
 type Engine interface {
@@ -358,6 +368,9 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 		return
 	case req.Image != nil && req.Image.URI != "" && req.Image.URI != rt.Image():
 		bad(fmt.Sprintf("image %s is not the image of runtime %s (%s)", req.Image.URI, rt.Name, rt.Image()))
+		return
+	case otherEntrypoint(req.Entrypoint, rt.Entrypoint()):
+		bad(fmt.Sprintf("entrypoint %q is not the entrypoint of runtime %s (%q)", req.Entrypoint, rt.Name, rt.Entrypoint()))
 		return
 	}
 	now := s.now()

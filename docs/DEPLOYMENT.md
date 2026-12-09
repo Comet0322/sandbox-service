@@ -336,6 +336,9 @@ CHANGELOG). Where it differs:
   refuse anything else.
 - A snapshot carries `extensions` (`runtime`, `sizeBytes`, `expiresAt`),
   though the spec's Snapshot has no such property. The SDKs ignore it.
+- A create's `entrypoint` must be the runtime's. Absent, `[]` and the
+  SDKs' default `["tail","-f","/dev/null"]` count as not given, and the
+  runtime's entrypoint runs; any other gets 400.
 - What the service does not implement (templates, volumes, network policy,
   credential vault, platform, lifecycle hooks) is refused with 400, never
   ignored; `use_server_proxy` and signed endpoints too.

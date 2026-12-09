@@ -282,14 +282,15 @@ func TestCreateValidation(t *testing.T) {
 		body map[string]any
 		code int
 	}{
-		"other image":     {map[string]any{"image": map[string]string{"uri": "evil:latest"}}, 400},
-		"volumes":         {map[string]any{"volumes": []any{map[string]any{"name": "v"}}}, 400},
-		"network policy":  {map[string]any{"networkPolicy": map[string]any{"defaultAction": "allow"}}, 400},
-		"secure access":   {map[string]any{"secureAccess": true}, 400},
-		"too long":        {map[string]any{"timeout": 999999999}, 400},
-		"other runtime":   {map[string]any{"extensions": map[string]any{"runtime": "oma"}}, 403},
-		"short idle":      {map[string]any{"lifecycle": map[string]any{"idlePolicy": map[string]any{"idleTimeoutSeconds": 5}}}, 400},
-		"sdk defaults ok": {map[string]any{"image": map[string]string{"uri": "busybox:1.37.0"}, "entrypoint": []string{"tail", "-f", "/dev/null"}, "resourceLimits": map[string]string{"cpu": "1", "memory": "2Gi"}, "secureAccess": false, "env": map[string]string{}}, 202},
+		"other image":      {map[string]any{"image": map[string]string{"uri": "evil:latest"}}, 400},
+		"volumes":          {map[string]any{"volumes": []any{map[string]any{"name": "v"}}}, 400},
+		"network policy":   {map[string]any{"networkPolicy": map[string]any{"defaultAction": "allow"}}, 400},
+		"other entrypoint": {map[string]any{"entrypoint": []string{"sleep", "1"}}, 400},
+		"secure access":    {map[string]any{"secureAccess": true}, 400},
+		"too long":         {map[string]any{"timeout": 999999999}, 400},
+		"other runtime":    {map[string]any{"extensions": map[string]any{"runtime": "oma"}}, 403},
+		"short idle":       {map[string]any{"lifecycle": map[string]any{"idlePolicy": map[string]any{"idleTimeoutSeconds": 5}}}, 400},
+		"sdk defaults ok":  {map[string]any{"image": map[string]string{"uri": "busybox:1.37.0"}, "entrypoint": []string{"tail", "-f", "/dev/null"}, "resourceLimits": map[string]string{"cpu": "1", "memory": "2Gi"}, "secureAccess": false, "env": map[string]string{}}, 202},
 	}
 	for name, c := range cases {
 		code, out := a.do("POST", "/sandboxes", c.body)
