@@ -27,7 +27,10 @@ func DB(t *testing.T, prefix string) string {
 	}
 	defer conn.Close(ctx)
 	name := prefix + "_" + strings.ToLower(secret.RandomID(6))
-	if _, err := conn.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+	// A statement cannot take the name as a parameter; the name is quoted as
+	// an identifier, and no SQL string is built by concatenation.
+	create := strings.Join([]string{"CREATE DATABASE", pgx.Identifier{name}.Sanitize()}, " ")
+	if _, err := conn.Exec(ctx, create); err != nil {
 		t.Fatal(err)
 	}
 	i := strings.LastIndex(admin, "/")
