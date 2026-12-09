@@ -40,13 +40,13 @@ type ServiceResolver struct {
 
 func (s *ServiceResolver) Resolve(ctx context.Context, ticket, sourceIP string) (*Grant, error) {
 	body, _ := json.Marshal(map[string]string{"proxyToken": ticket, "sourceIp": sourceIP})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL, bytes.NewReader(body)) // #nosec G704 -- s.URL is the operator's -resolve-url flag
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("OPEN-SANDBOX-API-KEY", s.Key)
-	resp, err := s.Client.Do(req)
+	resp, err := s.Client.Do(req) // #nosec G704 -- s.URL is the operator's -resolve-url flag
 	if err != nil {
 		if ue, ok := err.(*url.Error); ok {
 			err = ue.Err

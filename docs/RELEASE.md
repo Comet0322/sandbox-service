@@ -83,6 +83,10 @@ Read `report.md` in the run directory scan.sh prints:
   each new one fixed or triaged with the user. At v0.1.0 gosec reports six,
   all from before it: G115 in `internal/kube/kube.go` (3) and
   `internal/engine/ops.go` (1), G304 in `internal/config/config.go` (2).
+  v0.4.0 accepted three more, suppressed with `#nosec` and a reason: G704
+  in `internal/egressproxy/resolve.go` (2, the URL is the operator's
+  `-resolve-url` flag) and G304 in `cmd/egress-proxy/main.go` (1, the
+  operator's `-resolver-key-file` flag).
 - govulncheck, OSV, Trivy: no known-fixable vulnerability; a fixed Go
   standard library vulnerability means bumping the toolchain (`go.mod`,
   `Dockerfile`, `Dockerfile.execd`).

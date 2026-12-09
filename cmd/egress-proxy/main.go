@@ -45,7 +45,7 @@ func main() {
 }
 
 func run(listen, resolveURL, keyFile, block string, log *slog.Logger) error {
-	key, err := os.ReadFile(keyFile)
+	key, err := os.ReadFile(keyFile) // #nosec G304 -- keyFile is the operator's -resolver-key-file flag
 	if err != nil {
 		return fmt.Errorf("resolver key: %w", err)
 	}
