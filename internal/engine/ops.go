@@ -66,6 +66,7 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		gen = sb.Generation
 	}
 	restoreKey := ""
+	var restoreSnapshot *store.Snapshot
 	if sb.RestoreSnapshot != "" {
 		sn, err := e.st.GetSnapshot(ctx, sb.RestoreSnapshot, "")
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -74,7 +75,7 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		if err != nil || sn.State != store.SnapReady {
 			return e.giveUp(ctx, sb, resume, ReasonRestoreFailed, "the snapshot to restore is not available")
 		}
-		restoreKey = sn.ObjectKey
+		restoreKey, restoreSnapshot = sn.ObjectKey, sn
 	}
 	var override *kube.Workload
 	if sb.Image != nil {
@@ -149,6 +150,17 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 			}
 			continue
 		}
+		if restoreSnapshot != nil && rt.Snapshot == nil {
+			return e.giveUp(ctx, sb, resume, ReasonRestoreFailed, "the runtime keeps no snapshot")
+		}
+		if restoreSnapshot != nil && rt.Snapshot.Transport == "execd" {
+			if err := e.restoreThroughExecd(ctx, sb, p, rt, restoreSnapshot, deadline); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return e.giveUp(ctx, sb, resume, ReasonRestoreFailed, err.Error())
+			}
+		}
 		if err := e.bind(ctx, sb, p); err != nil {
 			e.log.Warn("bind failed", "sandbox", sb.ID, "pod", p.Name, "error", err.Error())
 			if time.Now().After(deadline) {
@@ -214,30 +226,31 @@ func (e *Engine) bind(ctx context.Context, sb *store.Sandbox, p *store.Pod) erro
 			return err
 		}
 	}
+	rt := e.runtime(sb.Runtime)
+	if err := e.bindSidecar(ctx, sb, p, rt, env); err != nil || !rt.InWorkload() {
+		return err
+	}
 	ticket := e.keys.Execd(sb.ID, sb.Generation)
 	b := execd.Binding{SandboxID: sb.ID, Generation: uint64(sb.Generation), AccessTicketHash: secret.Hash(ticket), Envs: env}
-	rt := e.runtime(sb.Runtime)
-	bases := []string{e.serviceBase(rt, p.IP)}
-	if rt.InWorkload() {
-		bases = append(bases, e.clientBase(rt, p.IP))
+	if rt.Start == "on_bind" {
+		b.EntrypointPolicy = "restart"
 	}
-	for i, base := range bases {
-		first := b
-		if i == 1 && rt.Start == "on_bind" {
-			// The workload's execd starts the workload now, with the env.
-			first.EntrypointPolicy = "restart"
-		}
-		err := e.ex.Bind(ctx, base, e.keys.Bootstrap(p.Name), first)
-		if errors.Is(err, execd.ErrUnauthorized) {
-			// Bound by an earlier attempt, which started the workload: bind
-			// again with its own token, leaving the workload running.
-			err = e.ex.Bind(ctx, base, ticket, b)
-		}
-		if err != nil {
-			return err
-		}
+	return e.bindExecd(ctx, e.clientBase(rt, p.IP), p.Name, ticket, b)
+}
+
+func (e *Engine) bindSidecar(ctx context.Context, sb *store.Sandbox, p *store.Pod, rt *config.Runtime, env map[string]string) error {
+	ticket := e.sidecarTicket(sb, p.Namespace, p.Name)
+	b := execd.Binding{SandboxID: sb.ID, Generation: uint64(sb.Generation), AccessTicketHash: secret.Hash(ticket), Envs: env}
+	return e.bindExecd(ctx, e.serviceBase(rt, p.IP), p.Name, ticket, b)
+}
+
+func (e *Engine) bindExecd(ctx context.Context, base, pod, ticket string, b execd.Binding) error {
+	err := e.ex.Bind(ctx, base, e.keys.Bootstrap(pod), b)
+	if errors.Is(err, execd.ErrUnauthorized) {
+		b.EntrypointPolicy = ""
+		err = e.ex.Bind(ctx, base, ticket, b)
 	}
-	return nil
+	return err
 }
 
 // pause snapshots a running sandbox and deletes its pod. Every step may be
@@ -301,7 +314,7 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 	res, err := e.takeSnapshot(ctx, sb, rt, p.IP, sn.ObjectKey)
 	if err != nil {
 		sn.State, sn.Reason, sn.Message = store.SnapFailed, "FAILED", err.Error()
-		_, _ = e.st.FinishSnapshot(ctx, sn)
+		_, _ = e.st.FinishSnapshot(ctx, sn, sb.Lease)
 		e.audit("pause failed", "sandbox", sb.ID, "error", err.Error())
 		if p, perr := alive(); perr == nil && p == nil {
 			return lostPod("the pod was lost while pausing")
@@ -310,12 +323,14 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 	}
 	if e.activeSince(ctx, sb) {
 		sn.State, sn.Reason = store.SnapFailed, "CANCELLED"
-		_, _ = e.st.FinishSnapshot(ctx, sn)
+		_, _ = e.st.FinishSnapshot(ctx, sn, sb.Lease)
 		return back(ReasonPauseAborted, "activity arrived while pausing")
 	}
 	sn.State, sn.Size, sn.SHA256 = store.SnapReady, &res.Size, res.SHA256
-	if _, err := e.st.FinishSnapshot(ctx, sn); err != nil {
+	if ok, err := e.st.FinishSnapshot(ctx, sn, sb.Lease); err != nil {
 		return err
+	} else if !ok {
+		return store.ErrLostLease
 	}
 	return e.finishPause(ctx, sb, snapID, res.Size, res.Took)
 }

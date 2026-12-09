@@ -62,20 +62,35 @@ cd "$SNAPSHOT_DIR"
 work=$(mktemp -d "${SNAPSHOT_TMP:-/tmp}/snapshot.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 list=$work/list
-out=$work/snapshot.tar.zst
-: > "$list"
+out=${SNAPSHOT_FILE:-$work/snapshot.tar.zst}
 add() {
   [ -e "$1" ] || [ -L "$1" ] || return 0%s
   printf '%%s\0' "$1" >> "$list"
 }
-%s
+archive() {
+  : > "$list"
+  %s
+  tar --zstd --null --verbatim-files-from --anchored --wildcards --warning=no-file-changed %s -cpf "$out" -T "$list"
+}
 rc=0
-tar --zstd --null --verbatim-files-from --anchored --wildcards --warning=no-file-changed %s -cpf "$out" -T "$list" || rc=$?
+archive || rc=$?
+if [ -n "${SNAPSHOT_FILE:-}" ]; then
+  # GNU tar returns 1 when files change during creation.
+  for retry in 1 2; do
+    [ "$rc" -eq 1 ] || break
+    sleep 0.2
+    rc=0
+    archive || rc=$?
+  done
+  if [ "$rc" -eq 1 ]; then echo SNAPSHOT_UNSTABLE >&2; exit 1; fi
+fi
 if [ "$rc" -gt 1 ]; then echo "tar failed with code $rc" >&2; exit "$rc"; fi
 size=$(stat -c %%s "$out")
 if [ "$size" -gt %d ]; then echo "SNAPSHOT_TOO_LARGE size=$size" >&2; exit 3; fi
 sum=$(sha256sum "$out" | cut -d' ' -f1)
-curl -sfS --retry 2 -T "$out" "$SNAPSHOT_URL"
+if [ -z "${SNAPSHOT_FILE:-}" ]; then
+  curl -sfS --retry 2 -T "$out" "$SNAPSHOT_URL"
+fi
 echo "SNAPSHOT size=$size sha256=$sum"
 `, skip, strings.Join(adds, "\n"), strings.Join(ex, " "), rt.MaxBytes)
 }
@@ -94,23 +109,46 @@ func (e *Engine) takeSnapshot(ctx context.Context, sb *store.Sandbox, rt *config
 		return nil, errors.New("the runtime keeps no snapshot")
 	}
 	start := time.Now()
-	url, err := e.obj.PutURL(ctx, key)
-	if err != nil {
-		return nil, fmt.Errorf("presign: %w", err)
+	env := map[string]string{"SNAPSHOT_DIR": rt.SnapshotMount}
+	ticket := e.sidecarTicket(sb, sb.Namespace, sb.Pod)
+	base := e.serviceBase(rt, ip)
+	file := ""
+	if rt.Snapshot.Transport == "execd" {
+		if !e.PodLive(sb.Namespace, sb.Pod, ip) {
+			return nil, errors.New("snapshot pod is not live at its recorded address")
+		}
+		var cancel context.CancelFunc
+		var err error
+		ctx, cancel, err = e.snapshotTransfer(ctx, snapshotTimeout)
+		if err != nil {
+			return nil, err
+		}
+		defer cancel()
+		file = snapshotFile()
+		env["SNAPSHOT_FILE"] = file
+		defer e.removeSnapshotFile(ctx, base, ticket, file)
+	} else {
+		url, err := e.obj.PutURL(ctx, key)
+		if err != nil {
+			return nil, errors.New("could not sign snapshot upload")
+		}
+		env["SNAPSHOT_URL"] = url
 	}
-	res, err := e.ex.Run(ctx, e.serviceBase(rt, ip), e.keys.Execd(sb.ID, sb.Generation), snapshotScript(rt),
-		map[string]string{"SNAPSHOT_URL": url, "SNAPSHOT_DIR": rt.SnapshotMount}, snapshotTimeout)
+	res, err := e.ex.Run(ctx, base, ticket, snapshotScript(rt), env, snapshotTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("execd: %w", err)
 	}
 	if res.ExitCode != 0 {
 		msg := strings.TrimSpace(res.Stderr)
+		if strings.Contains(msg, "SNAPSHOT_UNSTABLE") {
+			return nil, errors.New("workspace files kept changing during snapshot capture")
+		}
 		if strings.Contains(msg, "SNAPSHOT_TOO_LARGE") {
 			return nil, fmt.Errorf("the snapshot exceeds %d bytes (%s)", rt.MaxBytes, msg)
 		}
 		return nil, fmt.Errorf("the snapshot command exited with %d: %s", res.ExitCode, lastLine(msg))
 	}
-	out := &snapResult{Took: time.Since(start)}
+	out := &snapResult{}
 	for _, line := range strings.Split(res.Stdout, "\n") {
 		if !strings.HasPrefix(line, "SNAPSHOT ") {
 			continue
@@ -125,9 +163,15 @@ func (e *Engine) takeSnapshot(ctx context.Context, sb *store.Sandbox, rt *config
 			}
 		}
 	}
-	if out.SHA256 == "" {
-		return nil, fmt.Errorf("the snapshot command gave no result: %s", lastLine(res.Stdout))
+	if len(out.SHA256) != 64 || out.Size <= 0 || out.Size > rt.MaxBytes {
+		return nil, errors.New("the snapshot command gave an invalid size or checksum")
 	}
+	if file != "" {
+		if err := e.uploadSnapshot(ctx, base, ticket, file, key, out); err != nil {
+			return nil, err
+		}
+	}
+	out.Took = time.Since(start)
 	return out, nil
 }
 
@@ -166,7 +210,7 @@ func (e *Engine) snapshotOp(ctx context.Context, sn *store.Snapshot) {
 	}
 	failed := func(msg string) {
 		sn.State, sn.Reason, sn.Message = store.SnapFailed, "FAILED", msg
-		_, _ = e.st.FinishSnapshot(ctx, sn)
+		_, _ = e.st.FinishSnapshot(ctx, sn, "")
 		e.audit("snapshot failed", "snapshot", sn.ID, "sandbox", sn.SandboxID, "error", msg)
 	}
 	sb, err := e.st.GetSandbox(ctx, sn.SandboxID, "")
@@ -185,7 +229,7 @@ func (e *Engine) snapshotOp(ctx context.Context, sn *store.Snapshot) {
 		return
 	}
 	sn.State, sn.Size, sn.SHA256 = store.SnapReady, &res.Size, res.SHA256
-	if ok, err := e.st.FinishSnapshot(ctx, sn); err == nil && !ok {
+	if ok, err := e.st.FinishSnapshot(ctx, sn, ""); err == nil && !ok {
 		// No longer ours to finish: do not leave the object behind.
 		_ = e.obj.Delete(ctx, sn.ObjectKey)
 		return

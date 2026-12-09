@@ -11,7 +11,7 @@ var (
 	podFields = map[string]bool{
 		"Runtime.Template": true, "Runtime.Execd": true, "Runtime.Start": true, "Runtime.Container": true,
 		"Runtime.Credential": true, "Credential.Container": true, "Credential.Env": true,
-		"Runtime.Snapshot": true, "Snapshot.Volume": true, "Snapshot.MaxSize": true,
+		"Runtime.Snapshot": true, "Snapshot.Volume": true, "Snapshot.MaxSize": true, "Snapshot.Transport": true,
 		"Runtime.NoProxy": true,
 	}
 	// poolFields shape the pool, the sandboxes' lives or the gateway, not
@@ -76,7 +76,7 @@ func TestRuntimeFieldsClassified(t *testing.T) {
 	}
 	for key, field := range map[string]string{"Runtime.Template": "Template", "Runtime.Execd": "ExecdMode",
 		"Runtime.Start": "Start", "Runtime.Container": "Container", "Runtime.Credential": "Credential",
-		"Snapshot.Volume": "SnapshotVol", "Snapshot.MaxSize": "SnapshotSize", "Runtime.NoProxy": "NoProxy"} {
+		"Snapshot.Volume": "SnapshotVol", "Snapshot.MaxSize": "SnapshotSize", "Snapshot.Transport": "SnapshotTransport", "Runtime.NoProxy": "NoProxy"} {
 		if !podFields[key] || !shape[field] {
 			t.Errorf("%s should reach podShape.%s", key, field)
 		}

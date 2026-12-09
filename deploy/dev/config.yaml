@@ -26,10 +26,11 @@ namespaces:
   - {name: sbx-c}
   - {name: sbx-a, soft_cap: 4, owner: deployment/sandbox-pods}
   - {name: sbx-b, owner: deployment/sandbox-pods}
+  - {name: sbx-snapshot, owner: deployment/sandbox-pods}
 # Where an image_override client's images may come from.
 registries: [docker.io]
 clients:
-  e2e: {key_file: /etc/sandbox-service-secrets/client-e2e, runtimes: [generic, generic-cold], default_runtime: generic}
+  e2e: {key_file: /etc/sandbox-service-secrets/client-e2e, runtimes: [generic, generic-cold, snapshot-execd], default_runtime: generic}
   # image_override: dev has the egress NetworkPolicies, so this client may
   # run its own images (e2e stays without, for the refusals).
   e2e-other: {key_file: /etc/sandbox-service-secrets/client-e2e-other, runtimes: [generic], image_override: true}
@@ -40,7 +41,7 @@ clients:
   egress-proxy: {key_file: /etc/sandbox-service-secrets/client-egress-proxy, resolver: true}
 # Raise with every change to execd or runtimes (deploy/dev/up.sh rolls it out);
 # the service runs on the newest set stored in Postgres, not on this file.
-runtimes_version: 4
+runtimes_version: 5
 runtimes:
   generic:
     template: generic-pod.yaml
@@ -56,6 +57,13 @@ runtimes:
     # A create may name up to two domains; generic-cold one, so the e2e
     # sees both sides of the cap.
     egress: {max_domains: 2, allow_wildcard: true}
+  snapshot-execd:
+    template: generic-pod.yaml
+    execd: workload
+    start: on_bind
+    namespaces: [sbx-snapshot]
+    max: 3
+    snapshot: {volume: home, include: ["."], exclude: [tmp, "**/cache"], max_size: 128Mi, transport: execd}
   generic-cold:
     template: generic-pod.yaml
     namespaces: [sbx-b]

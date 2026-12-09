@@ -210,11 +210,11 @@ func TestRenderedPassesTheCheck(t *testing.T) {
 	}
 	np := &config.NetworkPolicy{ServiceNamespace: "sandbox-system", ObjectStoreNamespace: "minio", ObjectStorePort: 9000, ProxyPort: 3128}
 	pod := map[string]string{"app.kubernetes.io/managed-by": "sandbox-service", "sandbox-service/runtime": "oma", "sandbox-service/instance": "prod"}
-	if v := netpol.Violation(policies, pod, append(netpol.Base(np), infra...)); v != "" {
+	if v := netpol.Violation(policies, pod, append(netpol.Base(np, true), infra...)); v != "" {
 		t.Fatalf("render.sh's own policies fail the check: %s", v)
 	}
 	// Without the runtime's infra, its own policy is the violation.
-	if v := netpol.Violation(policies, pod, netpol.Base(np)); !strings.Contains(v, "sandbox-service-egress-oma") {
+	if v := netpol.Violation(policies, pod, netpol.Base(np, true)); !strings.Contains(v, "sandbox-service-egress-oma") {
 		t.Fatalf("violation %q", v)
 	}
 }

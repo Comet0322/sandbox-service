@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -115,7 +116,7 @@ func (c *client) wait(id, state string, within time.Duration) *sandbox {
 		if sb.Status.State == state {
 			return sb
 		}
-		if sb.Status.State == "Failed" && state != "Failed" {
+		if (sb.Status.State == "Failed" && state != "Failed") || (state == "Running" && sb.Status.Reason == "RESTORE_FAILED") {
 			c.t.Fatalf("sandbox %s failed: %s %s", id, sb.Status.Reason, sb.Status.Message)
 		}
 		time.Sleep(500 * time.Millisecond)
@@ -335,12 +336,32 @@ cat proj/src/main.go; stat -c %a proj/src/main.go; readlink proj/link
 echo "FOO=$FOO"`
 
 func TestSnapshotPauseResume(t *testing.T) {
+	t.Run("presigned", func(t *testing.T) { testSnapshotPauseResume(t, "generic") })
+	t.Run("execd", func(t *testing.T) { testSnapshotPauseResume(t, "snapshot-execd") })
+}
+
+func testSnapshotPauseResume(t *testing.T, runtime string) {
 	a, _ := newClients(t)
-	sb := a.create(map[string]any{"env": map[string]string{"FOO": "bar"}})
+	sb := a.create(map[string]any{
+		"env": map[string]string{"FOO": "bar"}, "extensions": map[string]string{"runtime": runtime},
+	})
 	run := a.wait(sb.ID, "Running", 60*time.Second)
 	a.run(sb.ID, workload)
 	cred1 := run.Extensions["credential"]
 	pod1 := adminPod(t, sb.ID)
+	if runtime == "snapshot-execd" {
+		t.Log("checking direct object store reachability from the sandbox")
+		minioService := kubectl(t, "-n", "sandbox-system", "get", "svc", "minio", "-o", "jsonpath={.spec.clusterIP}")
+		minioPod := kubectl(t, "-n", "sandbox-system", "get", "pods", "-l", "app.kubernetes.io/name=minio", "-o", "jsonpath={.items[0].status.podIP}")
+		for _, address := range []string{minioService, minioPod} {
+			if net.ParseIP(address) == nil {
+				t.Fatalf("invalid MinIO address: %q", address)
+			}
+			a.run(sb.ID, fmt.Sprintf(`unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+if wget -T 3 -qO- http://%s:9000/minio/health/live; then echo "reached object store"; exit 1; fi`, address))
+		}
+		a.run(sb.ID, "printf restored-before-start > /home/work/at-start")
+	}
 
 	// A client snapshot, then a pause.
 	code, out := a.do("POST", "/sandboxes/"+sb.ID+"/snapshots", map[string]string{"name": "s1"})
@@ -384,8 +405,17 @@ func TestSnapshotPauseResume(t *testing.T) {
 	if pod2 := adminPod(t, sb.ID); pod2 == pod1 || pod2 == "" {
 		t.Fatalf("resume reused pod %s", pod1)
 	}
-	if gen, _ := strconv.Atoi(res.Extensions["generation"]); gen < 2 || res.Extensions["credential"] == cred1 {
+	if gen, _ := strconv.Atoi(res.Extensions["generation"]); gen != 2 || (cred1 != "" && res.Extensions["credential"] == cred1) {
 		t.Fatalf("resume kept generation or credential: %v", res.Extensions)
+	}
+	if runtime == "snapshot-execd" {
+		if proof := strings.TrimSpace(a.run(sb.ID, "cat /home/work/started-with")); proof != "restored-before-start" {
+			t.Fatalf("workload started before restore: %q", proof)
+		}
+		spec := kubectl(t, "-n", "sbx-snapshot", "get", "pod", adminPod(t, sb.ID), "-o", "json")
+		if spec == "" || strings.Contains(spec, "SNAPSHOT_URL") || strings.Contains(spec, "X-Amz-") {
+			t.Fatal("restore pod spec missing or contains an object store URL")
+		}
 	}
 	out2 := a.run(sb.ID, check)
 	for _, want := range []string{"unpushed", "600", "src/main.go", "cache-absent", "tmp-absent", "FOO=bar"} {
@@ -396,7 +426,9 @@ func TestSnapshotPauseResume(t *testing.T) {
 
 	// A new sandbox from the client snapshot, after the first is deleted.
 	a.do("DELETE", "/sandboxes/"+sb.ID, nil)
-	sb2 := a.create(map[string]any{"snapshotId": snap.ID})
+	sb2 := a.create(map[string]any{
+		"snapshotId": snap.ID, "extensions": map[string]string{"runtime": runtime},
+	})
 	a.wait(sb2.ID, "Running", 3*time.Minute)
 	if out := a.run(sb2.ID, check); !strings.Contains(out, "unpushed") || !strings.Contains(out, "FOO=\n") && !strings.HasSuffix(strings.TrimSpace(out), "FOO=") {
 		t.Fatalf("restored from snapshot:\n%s", out)
@@ -490,8 +522,13 @@ func TestColdRuntime(t *testing.T) {
 }
 
 func TestReplicaKilledDuringPause(t *testing.T) {
+	t.Run("presigned", func(t *testing.T) { testReplicaKilledDuringPause(t, "generic") })
+	t.Run("execd", func(t *testing.T) { testReplicaKilledDuringPause(t, "snapshot-execd") })
+}
+
+func testReplicaKilledDuringPause(t *testing.T, runtime string) {
 	a, _ := newClients(t)
-	sb := a.create(nil)
+	sb := a.create(map[string]any{"extensions": map[string]string{"runtime": runtime}})
 	a.wait(sb.ID, "Running", 60*time.Second)
 	a.run(sb.ID, "echo survived > /home/work/ha")
 	a.do("POST", "/sandboxes/"+sb.ID+"/pause", nil)
@@ -706,4 +743,89 @@ func omaImage(t *testing.T) string {
 	}
 	t.Fatal("no image in oma-pod.yaml")
 	return ""
+}
+
+func TestExecdRestoreRejectsBadChecksumAndRetries(t *testing.T) {
+	a, _ := newClients(t)
+	sb := a.create(map[string]any{"extensions": map[string]string{"runtime": "snapshot-execd"}})
+	a.wait(sb.ID, "Running", 60*time.Second)
+	a.run(sb.ID, "echo kept > /home/work/at-start")
+	if code, body := a.do("POST", "/sandboxes/"+sb.ID+"/pause", nil); code != http.StatusAccepted {
+		t.Fatalf("pause: %d %s", code, body)
+	}
+	a.wait(sb.ID, "Paused", 2*time.Minute)
+
+	// The dev database deliberately reports the wrong checksum for this snapshot.
+	if strings.Trim(sb.ID, "sbx0123456789abcdef") != "" {
+		t.Fatalf("unexpected sandbox ID %q", sb.ID)
+	}
+	sql := func(statement string) string {
+		t.Helper()
+		return kubectl(t, "-n", "sandbox-system", "exec", "postgres-0", "--",
+			"psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", "sandbox", "-d", "sandbox", "-c", statement)
+	}
+	where := " WHERE kind = 'pause' AND sandbox_id = '" + sb.ID + "' AND state = 'Ready'"
+	checksum := sql("SELECT sha256 FROM snapshots" + where)
+	if len(checksum) != 64 || strings.Trim(checksum, "0123456789abcdef") != "" {
+		t.Fatalf("unexpected snapshot checksum %q", checksum)
+	}
+	if got := sql("UPDATE snapshots SET sha256 = repeat('0', 64)" + where); got != "UPDATE 1" {
+		t.Fatalf("could not change checksum: %q", got)
+	}
+	if code, body := a.do("POST", "/sandboxes/"+sb.ID+"/resume", nil); code != http.StatusAccepted {
+		t.Fatalf("resume: %d %s", code, body)
+	}
+
+	deadline := time.Now().Add(time.Minute)
+	for {
+		now, _ := a.get(sb.ID)
+		if now.Status.State == "Paused" && now.Status.Reason == "RESTORE_FAILED" {
+			break
+		}
+		if now.Status.State == "Running" || time.Now().After(deadline) {
+			t.Fatalf("bad snapshot was not rejected: %+v", now.Status)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if got := adminPod(t, sb.ID); got != "" {
+		t.Fatalf("failed restore still has bound pod %s", got)
+	}
+	if got := sql("UPDATE snapshots SET sha256 = '" + checksum + "'" + where); got != "UPDATE 1" {
+		t.Fatalf("original snapshot was not kept: %q", got)
+	}
+	if code, body := a.do("POST", "/sandboxes/"+sb.ID+"/resume", nil); code != http.StatusAccepted {
+		t.Fatalf("retry: %d %s", code, body)
+	}
+	a.wait(sb.ID, "Running", time.Minute)
+	if got := strings.TrimSpace(a.run(sb.ID, "cat /home/work/started-with")); got != "kept" {
+		t.Fatalf("retried workload did not start with the restored workspace: %q", got)
+	}
+}
+
+func TestExecdSnapshotLargeArchive(t *testing.T) {
+	for i := range 2 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			a, _ := newClients(t)
+			sb := a.create(map[string]any{"extensions": map[string]string{"runtime": "snapshot-execd"}})
+			a.wait(sb.ID, "Running", time.Minute)
+			want := strings.TrimSpace(a.run(sb.ID, `set -e
+dd if=/dev/urandom of=/home/work/payload bs=1M count=36 2>/dev/null
+sha256sum /home/work/payload`))
+			if code, body := a.do("POST", "/sandboxes/"+sb.ID+"/pause", nil); code != http.StatusAccepted {
+				t.Fatalf("pause: %d %s", code, body)
+			}
+			a.wait(sb.ID, "Paused", 2*time.Minute)
+			start := time.Now()
+			if code, body := a.do("POST", "/sandboxes/"+sb.ID+"/resume", nil); code != http.StatusAccepted {
+				t.Fatalf("resume: %d %s", code, body)
+			}
+			a.wait(sb.ID, "Running", 2*time.Minute)
+			elapsed := time.Since(start)
+			if got := strings.TrimSpace(a.run(sb.ID, "sha256sum /home/work/payload")); got == "" || got != want {
+				t.Fatalf("restored payload checksum = %q, want %q", got, want)
+			}
+			t.Logf("36 MiB payload restored in %s", elapsed.Round(time.Millisecond))
+		})
+	}
 }

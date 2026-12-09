@@ -7,7 +7,7 @@ spec:
     - name: work
       image: busybox:1.37.0
       imagePullPolicy: IfNotPresent
-      command: ["sh", "-c", "mkdir -p /home/work/www && exec httpd -f -p 8000 -h /home/work/www"]
+      command: ["sh", "-c", "mkdir -p /home/work/www && if [ -f /home/work/at-start ]; then cp /home/work/at-start /home/work/started-with; fi && exec httpd -f -p 8000 -h /home/work/www"]
       workingDir: /home/work
       securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
       resources: {requests: {cpu: 20m, memory: 16Mi}, limits: {memory: 128Mi}}

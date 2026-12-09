@@ -339,11 +339,12 @@ type Expiry struct {
 }
 
 type Snapshot struct {
-	Volume  string   `json:"volume"`
-	Include []string `json:"include"`
-	Exclude []string `json:"exclude"`
-	MaxSize string   `json:"max_size"`
-	Retain  Duration `json:"retain"`
+	Transport string   `json:"transport,omitempty"`
+	Volume    string   `json:"volume"`
+	Include   []string `json:"include"`
+	Exclude   []string `json:"exclude"`
+	MaxSize   string   `json:"max_size"`
+	Retain    Duration `json:"retain"`
 }
 
 type IdlePolicy struct {
@@ -411,6 +412,9 @@ func (r PortRange) Has(p int) bool { return p >= r.From && p <= r.To }
 
 // HasPort reports whether the gateway may forward to port of this runtime.
 func (r *Runtime) HasPort(port, execd int) bool {
+	if r.Snapshot != nil && r.Snapshot.Transport == "execd" && port == r.ServicePort(execd) {
+		return false
+	}
 	if port == execd {
 		return true
 	}
@@ -836,14 +840,15 @@ func buildRuntime(r *Runtime, raw []byte, ex Execd, proxy *EgressProxy, ns map[s
 // snapshot keeps leaves the warm pods alone. TestRuntimeFieldsClassified
 // makes every Runtime field say whether it belongs here.
 type podShape struct {
-	Template     []byte
-	Execd        Execd
-	ExecdMode    string
-	Start        string
-	Container    string
-	Credential   *Credential
-	SnapshotVol  string
-	SnapshotSize string
+	Template          []byte
+	Execd             Execd
+	ExecdMode         string
+	Start             string
+	Container         string
+	Credential        *Credential
+	SnapshotVol       string
+	SnapshotSize      string
+	SnapshotTransport string `json:",omitempty"`
 	// Empty without a proxy, so a set without one keeps its hash.
 	Proxy   *EgressProxy `json:",omitempty"`
 	NoProxy []string     `json:",omitempty"`
@@ -856,6 +861,7 @@ func podHash(template []byte, ex Execd, r *Runtime) string {
 		ps.Proxy, ps.NoProxy = r.Proxy, r.NoProxy
 	}
 	if r.Snapshot != nil {
+		ps.SnapshotTransport = r.Snapshot.Transport
 		ps.SnapshotVol, ps.SnapshotSize = r.Snapshot.Volume, strconv.FormatInt(r.MaxBytes, 10)
 	}
 	b, _ := json.Marshal(ps)
@@ -985,6 +991,12 @@ func checkTemplate(r *Runtime) error {
 	}
 	if r.Snapshot != nil {
 		sn := r.Snapshot
+		if sn.Transport != "" && sn.Transport != "execd" {
+			return errors.New("snapshot.transport must be execd or omitted")
+		}
+		if sn.Transport == "execd" && (!r.InWorkload() || r.Start != "on_bind") {
+			return errors.New("snapshot.transport execd requires execd: workload and start: on_bind")
+		}
 		var vol *corev1.Volume
 		for i := range s.Volumes {
 			if s.Volumes[i].Name == sn.Volume {

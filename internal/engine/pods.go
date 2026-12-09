@@ -213,7 +213,7 @@ func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string,
 		}
 	}
 	restoreURL := ""
-	if restoreKey != "" {
+	if restoreKey != "" && rt.Snapshot != nil && rt.Snapshot.Transport != "execd" {
 		if restoreURL, err = e.obj.GetURL(ctx, restoreKey); err != nil {
 			return nil, err
 		}
@@ -604,7 +604,8 @@ func (e *Engine) RuntimeUnhealthy(rt *config.Runtime) string {
 	if np == nil {
 		return ""
 	}
-	allowed := append(netpol.Base(np), rt.Infra...)
+	viaExecd := rt.Snapshot != nil && rt.Snapshot.Transport == "execd"
+	allowed := append(netpol.Base(np, !viaExecd), rt.Infra...)
 	podLabels := kube.PodLabels(e.cfg.Instance, rt)
 	for _, ns := range rt.Namespaces {
 		if !e.kc.Watching(ns) {
@@ -613,6 +614,9 @@ func (e *Engine) RuntimeUnhealthy(rt *config.Runtime) string {
 		policies, ok := e.kc.NetworkPolicies(ns)
 		if !ok {
 			return "the service cannot list NetworkPolicies in " + ns + ": check its Role there"
+		}
+		if viaExecd && !netpol.Isolated(policies, podLabels) {
+			return "no NetworkPolicy isolates the runtime egress in " + ns
 		}
 		if v := netpol.Violation(policies, podLabels, allowed); v != "" {
 			return "NetworkPolicy " + v

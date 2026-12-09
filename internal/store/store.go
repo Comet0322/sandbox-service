@@ -829,13 +829,16 @@ func (s *Store) ClaimSnapshotOps(ctx context.Context, owner string, lease time.D
 	return out, err
 }
 
-// FinishSnapshot records the outcome of a snapshot being created; false
-// when it is no longer Creating (deleted meanwhile).
-func (s *Store) FinishSnapshot(ctx context.Context, sn *Snapshot) (bool, error) {
+// FinishSnapshot records the outcome of a snapshot being created.
+// A pause snapshot additionally requires the parent operation's lease.
+func (s *Store) FinishSnapshot(ctx context.Context, sn *Snapshot, pauseLease string) (bool, error) {
 	tag, err := s.db.Exec(ctx, `UPDATE snapshots SET transition_at = now(),
 		state = $2, reason = $3, message = $4, size_bytes = $5, sha256 = nullif($6, ''),
-		op_owner = NULL, op_until = NULL WHERE id = $1 AND state = 'Creating'`,
-		sn.ID, sn.State, sn.Reason, sn.Message, sn.Size, sn.SHA256)
+		op_owner = NULL, op_until = NULL WHERE id = $1 AND state = 'Creating'
+		AND (kind = 'client' OR (kind = 'pause' AND $7 <> '' AND EXISTS (
+			SELECT 1 FROM sandboxes s WHERE s.id = snapshots.sandbox_id AND s.state = 'Pausing'
+			AND s.op_owner = $7 AND s.op_until > now() FOR SHARE
+		)))`, sn.ID, sn.State, sn.Reason, sn.Message, sn.Size, sn.SHA256, pauseLease)
 	if err != nil {
 		return false, err
 	}
@@ -887,8 +890,8 @@ func (s *Store) PauseSnapshotsOf(ctx context.Context, sandbox string) ([]*Snapsh
 // OrphanPauseSnapshots lists pause snapshots whose sandbox is gone or has
 // moved past them.
 func (s *Store) OrphanPauseSnapshots(ctx context.Context) ([]*Snapshot, error) {
-	rows, err := s.db.Query(ctx, `SELECT `+snapCols+` FROM snapshots sn WHERE kind = 'pause' AND state <> 'Creating'
-		AND transition_at < now() - interval '1 minute'
+	rows, err := s.db.Query(ctx, `SELECT `+snapCols+` FROM snapshots sn WHERE kind = 'pause'
+		AND transition_at < now() - CASE WHEN state = 'Creating' THEN interval '10 minutes' ELSE interval '1 minute' END
 		AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = sn.sandbox_id AND s.state <> 'Terminated'
 			AND (coalesce(s.restore_snapshot, '') = sn.id OR s.state = ANY($1)))`, Transitional)
 	if err != nil {

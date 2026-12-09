@@ -41,10 +41,10 @@ done
 "$kind" load docker-image --name "$cluster" sandbox-service:dev sandbox-execd:dev egress-proxy:dev sandbox-dev-minio:dev busybox:1.37.0 node:22-slim postgres:16 >/dev/null
 
 echo "== namespaces"
-for ns in $svc sbx-a sbx-b sbx-c; do
+for ns in $svc sbx-a sbx-b sbx-c sbx-snapshot; do
 	kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 done
-for ns in sbx-a sbx-b sbx-c; do
+for ns in sbx-a sbx-b sbx-c sbx-snapshot; do
 	kubectl label namespace "$ns" --overwrite pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted >/dev/null
 done
 # A stand-in for the model (LLM) gateway, in a namespace of its own: only the
@@ -90,6 +90,7 @@ for ns in sbx-a sbx-b; do
 	RUNTIME_EGRESS="multica=$here/egress-multica.yaml oma=$here/egress-oma.yaml" INSTANCE=dev \
 	OBJECT_STORE_NAMESPACE=$svc "$root/deploy/namespace/render.sh" "$ns" "$svc" | kubectl apply -f - >/dev/null
 done
+INSTANCE=dev "$root/deploy/namespace/render.sh" sbx-snapshot "$svc" | kubectl apply -f - >/dev/null
 sed "s|MANAGER_HOST|$gw|" "$here/multica-pod.yaml.in" >"$here/multica-pod.yaml"
 
 echo "== secrets"

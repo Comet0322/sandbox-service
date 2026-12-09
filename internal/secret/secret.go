@@ -62,6 +62,11 @@ func (k *Keys) Execd(sandbox string, generation int) string {
 	return k.derive("execd", sandbox, strconv.Itoa(generation))
 }
 
+// SnapshotExecd is the internal sidecar token for one sandbox incarnation.
+func (k *Keys) SnapshotExecd(sandbox string, generation int) string {
+	return k.derive("snapshot-execd", sandbox, strconv.Itoa(generation))
+}
+
 // Credential is the credential a pod's workload gets in its environment.
 func (k *Keys) Credential(pod string) string { return "sbc_" + k.derive("credential", pod) }
 

@@ -427,13 +427,13 @@ CHANGELOG). Where it differs:
 | `credential` | An env var a container gets: a per-pod value the client reads from the sandbox's `extensions.credential`. |
 | `expiry` | Default and maximum lifetime; `renew-expiration` moves it. |
 | `paused_ttl` | A sandbox paused this long ends, snapshot and all. |
-| `snapshot` | What a pause or snapshot keeps: `include` and `exclude` are paths relative to the `volume` (an emptyDir mounted in the workload container); `.` means every top-level entry; `**/x` excludes `x` at any depth. `max_size` bounds the archive; `retain` is how long a client snapshot lives. |
+| `snapshot` | What a pause or snapshot keeps: `include` and `exclude` are paths relative to the `volume` (an emptyDir mounted in the workload container); `.` means every top-level entry; `**/x` excludes `x` at any depth. `max_size` bounds the archive; `retain` is how long a client snapshot lives. See [Snapshot transport](#snapshot-transport). |
 | `idle_policy` | Default auto-pause for creates that send none. |
 | `no_proxy` | Hosts this runtime's workload reaches directly, added to `egress_proxy.no_proxy`: every host of its `infra_egress`. |
 | `infra_egress` | A file of NetworkPolicy egress rules: the runtime's infra, reached directly. The same file render.sh's `RUNTIME_EGRESS` gives the runtime. See [Egress](#egress). |
 
 A change to what goes into the pod (the template, `execd`, `start`, the
-workload container, the credential, the snapshot volume or `max_size`)
+workload container, the credential, the snapshot volume, `max_size` or `transport`)
 replaces the runtime's warm pods, `max_unavailable` at a time; other
 settings (`warm`, `max`, ports, lifetimes, what a snapshot keeps) keep
 them. Running sandboxes keep their pods. The first start of v0.2.0
@@ -477,6 +477,33 @@ Rules:
   control first on a new install (`kubectl apply` starts both; control
   stores the set within seconds).
 
+## Snapshot transport
+
+Set `snapshot.transport: execd` on a runtime with `execd: workload` and
+`start: on_bind`. Deploy an execd image built with this service's
+`Dockerfile.execd`. The control replicas upload and download snapshots
+with their object store identity. The internal execd archives or restores
+the workspace volume. The workload entrypoint waits until the archive
+passes verification and extraction. Existing archives can be restored
+through execd. Omitting `transport` selects the presigned transport.
+
+Use a namespace whose sandbox policies omit object store access. Render
+its policy without `OBJECT_STORE_NAMESPACE` or `OBJECT_STORE_CIDR`, and
+keep the object store outside `infra_egress`. Control still needs network
+access to the store and the sandbox's internal execd port. Verify
+service-to-sidecar encryption before enabling the runtime in production.
+Where `network_policy` is configured, the service marks an execd
+snapshot runtime unhealthy if any watched namespace lacks an egress policy
+for its pods or grants egress outside its allowlist.
+
+Control handles up to two execd snapshot transfers per replica. Restore
+bounds the expanded tar stream to eight times `max_size`, capped at 8 GiB,
+and accepts at most 100,000 entries. Include the workspace volume and the
+sidecar's archive staging space in ephemeral-storage capacity planning.
+Before changing a runtime's transport, let its current lifecycle
+operations finish. To roll back to presigned transport, restore the
+object store egress for the affected Pods as part of the cutover.
+
 ## Egress
 
 A sandbox reaches the internet only through the egress proxy
@@ -495,8 +522,9 @@ A sandbox reaches the internet only through the egress proxy
   the manager's `SANDBOX_POD_TOKEN`, OMA's) go only to those hosts, so they
   never pass the proxy. A host missing from `no_proxy` goes to the proxy
   and is refused (403), never leaked.
-- **NetworkPolicies.** render.sh lets every sandbox pod reach DNS, the
-  object store and the proxy, plus its runtime's `infra_egress`. A direct
+- **NetworkPolicies.** render.sh lets sandbox pods reach DNS and the
+  proxy, plus each runtime's `infra_egress`. Object store access is
+  enabled only when supplied to the renderer. A direct
   connection anywhere else fails. Tools that ignore `HTTPS_PROXY` fail
   closed.
 - **The check.** With `network_policy` in `config.yaml` (it repeats
@@ -508,7 +536,8 @@ A sandbox reaches the internet only through the egress proxy
   `matchLabels` and `matchExpressions`, against the pods' labels, instance
   included; and `policyTypes` with Egress) has an egress rule that is not
   within one allowed rule: DNS (kube-dns, port 53), the object store, the
-  proxy, or the runtime's `infra_egress`. A shape it cannot read (a named
+  proxy, or the runtime's `infra_egress`. The base object store rule is
+  excluded for execd snapshot runtimes. A shape it cannot read (a named
   port, an unknown operator, a selector it cannot prove narrower) counts as
   wider. A runtime is also unhealthy while the NetworkPolicies of one of its
   namespaces cannot be listed (the Role lacks the rule).

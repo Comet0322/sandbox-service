@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"time"
 
@@ -75,6 +76,17 @@ func (s *Store) Check(ctx context.Context) error {
 // Key is the object key of a snapshot.
 func (s *Store) Key(instance, sandbox, snapshot string) string {
 	return s.prefix + instance + "/" + sandbox + "/" + snapshot + ".tar.zst"
+}
+
+// Put uploads a snapshot from the service.
+func (s *Store) Put(ctx context.Context, key string, data io.Reader, size int64) error {
+	_, err := s.api.PutObject(ctx, s.bucket, key, data, size, minio.PutObjectOptions{ContentType: "application/zstd", NumThreads: 1})
+	return err
+}
+
+// Open streams a snapshot to the service. The caller closes the reader.
+func (s *Store) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	return s.api.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
 }
 
 // PutURL is a presigned PUT for key.

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 
 	"github.com/Comet0322/sandbox-service/internal/config"
@@ -37,7 +38,7 @@ func TestViolation(t *testing.T) {
 	if err := yaml.UnmarshalStrict([]byte(infra), &rules); err != nil {
 		t.Fatal(err)
 	}
-	allowed := append(Base(np), rules...)
+	allowed := append(Base(np, true), rules...)
 	const rt = "  podSelector: {matchLabels: {sandbox-service/runtime: agent}}\n  policyTypes: [Egress]\n"
 	for name, c := range map[string]struct {
 		spec string
@@ -110,7 +111,25 @@ func TestViolationAnyPolicy(t *testing.T) {
 	ok := policy(t, "  podSelector: {}\n  policyTypes: [Egress]\n")
 	wide := policy(t, "  podSelector: {}\n  egress: [{}]\n")
 	wide.Name = "z-open"
-	if got := Violation([]*networkingv1.NetworkPolicy{wide, ok}, podLabels, Base(np)); !strings.HasPrefix(got, "sbx/z-open:") {
+	if got := Violation([]*networkingv1.NetworkPolicy{wide, ok}, podLabels, Base(np, true)); !strings.HasPrefix(got, "sbx/z-open:") {
 		t.Fatalf("violation %q", got)
+	}
+}
+
+func TestExecdSnapshotEgressExcludesObjectStore(t *testing.T) {
+	rules := Base(np, true)
+	p := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "sbx", Name: "legacy-object-store"},
+		Spec:       networkingv1.NetworkPolicySpec{Egress: rules},
+	}
+	policies := []*networkingv1.NetworkPolicy{p}
+	if !Isolated(policies, nil) || Isolated(nil, nil) {
+		t.Fatal("egress isolation does not follow selecting policies")
+	}
+	if got := Violation(policies, nil, rules); got != "" {
+		t.Fatalf("legacy storage policy: %s", got)
+	}
+	if got := Violation(policies, nil, Base(np, false)); got == "" {
+		t.Fatal("execd runtime accepted legacy object store egress")
 	}
 }

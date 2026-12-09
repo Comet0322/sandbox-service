@@ -264,6 +264,9 @@ type Workload struct {
 	Command []string
 }
 
+// SnapshotExecdLabel marks pods whose service sidecar uses a separate ticket.
+const SnapshotExecdLabel = "sandbox-service/snapshot-execd"
+
 // PodLabels are the labels of every pod of the runtime: its template's and
 // the service's.
 func PodLabels(instance string, rt *config.Runtime) map[string]string {
@@ -273,6 +276,10 @@ func PodLabels(instance string, rt *config.Runtime) map[string]string {
 	}
 	out[ManagedBy], out[InstanceLabel], out[RuntimeLabel] = ManagedByValue, instance, rt.Name
 	out[HashLabel], out[RoleLabel] = rt.Hash, "sandbox"
+	delete(out, SnapshotExecdLabel)
+	if rt.Snapshot != nil && rt.Snapshot.Transport == "execd" {
+		out[SnapshotExecdLabel] = "true"
+	}
 	return out
 }
 
@@ -293,6 +300,7 @@ func (c *Client) Render(cfg *config.Config, rt *config.Runtime, keys *secret.Key
 	if pd.Labels == nil {
 		pd.Labels = map[string]string{}
 	}
+	delete(pd.Labels, SnapshotExecdLabel)
 	for k, v := range PodLabels(cfg.Instance, rt) {
 		pd.Labels[k] = v
 	}
@@ -325,7 +333,12 @@ func (c *Client) Render(cfg *config.Config, rt *config.Runtime, keys *secret.Key
 
 	tmpSize := resource.MustParse("64Mi")
 	if rt.Snapshot != nil {
-		tmpSize = *resource.NewQuantity(rt.MaxBytes+512<<20, resource.BinarySI)
+		bytes := rt.MaxBytes + 512<<20
+		if rt.Snapshot.Transport == "execd" {
+			// Multipart parsing can stage a second copy before writing the file.
+			bytes += rt.MaxBytes
+		}
+		tmpSize = *resource.NewQuantity(bytes, resource.BinarySI)
 	}
 	s.Volumes = append(s.Volumes, corev1.Volume{Name: config.ExecdTmpVolume,
 		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: &tmpSize}}})

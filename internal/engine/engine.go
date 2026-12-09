@@ -54,6 +54,7 @@ type Engine struct {
 	guard       store.GuardStatus
 	guardLogged time.Time
 	sem         chan struct{}
+	transfers   chan struct{}
 }
 
 // New makes the engine. Runtime settings come from rts, never from cfg's
@@ -62,11 +63,12 @@ func New(cfg *config.Config, rts *runtimes.Source, st *store.Store, kc *kube.Cli
 	host, _ := os.Hostname()
 	return &Engine{
 		cfg: cfg, rts: rts, st: st, kc: kc, keys: keys, ex: execd.New(), obj: obj, m: m, log: log,
-		owner:    host + "-" + secret.RandomID(4),
-		health:   newHealth(cfg),
-		nudges:   []chan struct{}{make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)},
-		inflight: map[string]bool{},
-		sem:      make(chan struct{}, opConcurrency),
+		owner:     host + "-" + secret.RandomID(4),
+		health:    newHealth(cfg),
+		nudges:    []chan struct{}{make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)},
+		inflight:  map[string]bool{},
+		sem:       make(chan struct{}, opConcurrency),
+		transfers: make(chan struct{}, 2),
 	}
 }
 

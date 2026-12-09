@@ -171,3 +171,40 @@ func TestSnapshotTopLevelOddNames(t *testing.T) {
 		t.Fatalf("restored %s", g)
 	}
 }
+
+func TestExecdSnapshotRetriesChangingFiles(t *testing.T) {
+	tar, err := exec.LookPath("tar")
+	if err != nil {
+		t.Skip("tar not installed")
+	}
+	if _, err := exec.LookPath("zstd"); err != nil {
+		t.Skip("zstd not installed")
+	}
+	src, tmp, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	write(t, filepath.Join(src, "notes"), "stable on retry", 0o600)
+	write(t, filepath.Join(bin, "tar"), `#!/bin/sh
+if [ "$ALWAYS_UNSTABLE" = 1 ] || [ ! -f "$RETRY_MARKER" ]; then
+  touch "$RETRY_MARKER"
+  exit 1
+fi
+exec "$REAL_TAR" "$@"
+`, 0o700)
+	rt := &config.Runtime{
+		Snapshot: &config.Snapshot{Include: []string{"."}, Transport: "execd"},
+		MaxBytes: 1 << 20,
+	}
+	env := []string{
+		"PATH=" + bin + ":" + os.Getenv("PATH"), "REAL_TAR=" + tar,
+		"SNAPSHOT_DIR=" + src, "SNAPSHOT_TMP=" + tmp,
+		"SNAPSHOT_FILE=" + filepath.Join(tmp, "archive.tar.zst"),
+		"RETRY_MARKER=" + filepath.Join(tmp, "retried"),
+	}
+	out, stderr, err := run(t, snapshotScript(rt), append(env, "ALWAYS_UNSTABLE=0")...)
+	if err != nil || !strings.Contains(out, "SNAPSHOT size=") {
+		t.Fatalf("stable retry: %v: %s %s", err, out, stderr)
+	}
+	out, stderr, err = run(t, snapshotScript(rt), append(env, "ALWAYS_UNSTABLE=1")...)
+	if err == nil || !strings.Contains(stderr, "SNAPSHOT_UNSTABLE") || strings.Contains(out, "SNAPSHOT size=") {
+		t.Fatalf("persistent change: %v: %s %s", err, out, stderr)
+	}
+}

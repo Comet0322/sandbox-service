@@ -25,27 +25,32 @@ var ProxyLabels = map[string]string{"app.kubernetes.io/name": "egress-proxy", "a
 
 const nsLabel = "kubernetes.io/metadata.name"
 
-// Base is the egress deploy/namespace/render.sh gives every sandbox pod.
-func Base(np *config.NetworkPolicy) []networkingv1.NetworkPolicyEgressRule {
+// Base is the egress allowed by the namespace renderer.
+func Base(np *config.NetworkPolicy, allowObjectStore bool) []networkingv1.NetworkPolicyEgressRule {
 	inNS := func(ns string) *metav1.LabelSelector {
 		return &metav1.LabelSelector{MatchLabels: map[string]string{nsLabel: ns}}
 	}
-	store := networkingv1.NetworkPolicyPeer{NamespaceSelector: inNS(np.ObjectStoreNamespace)}
-	if np.ObjectStoreCIDR != "" {
-		store = networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: np.ObjectStoreCIDR}}
-	}
-	return []networkingv1.NetworkPolicyEgressRule{
+	base := []networkingv1.NetworkPolicyEgressRule{
 		{
 			To: []networkingv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{},
 				PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}}}},
 			Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolUDP, 53), port(corev1.ProtocolTCP, 53)},
 		},
-		{To: []networkingv1.NetworkPolicyPeer{store}, Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolTCP, np.ObjectStorePort)}},
 		{
 			To:    []networkingv1.NetworkPolicyPeer{{NamespaceSelector: inNS(np.ServiceNamespace), PodSelector: &metav1.LabelSelector{MatchLabels: ProxyLabels}}},
 			Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolTCP, np.ProxyPort)},
 		},
 	}
+	if allowObjectStore {
+		store := networkingv1.NetworkPolicyPeer{NamespaceSelector: inNS(np.ObjectStoreNamespace)}
+		if np.ObjectStoreCIDR != "" {
+			store = networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: np.ObjectStoreCIDR}}
+		}
+		base = append(base, networkingv1.NetworkPolicyEgressRule{
+			To: []networkingv1.NetworkPolicyPeer{store}, Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolTCP, np.ObjectStorePort)},
+		})
+	}
+	return base
 }
 
 func port(proto corev1.Protocol, n int32) networkingv1.NetworkPolicyPort {
@@ -65,12 +70,19 @@ func Violation(policies []*networkingv1.NetworkPolicy, podLabels map[string]stri
 		}
 		for i, r := range p.Spec.Egress {
 			if !slices.ContainsFunc(allowed, func(a networkingv1.NetworkPolicyEgressRule) bool { return ruleWithin(r, a, p.Namespace) }) {
-				return fmt.Sprintf("%s/%s: egress rule %d reaches more than DNS, the object store, the egress proxy and the runtime's infra_egress",
+				return fmt.Sprintf("%s/%s: egress rule %d reaches beyond the runtime egress allowlist",
 					p.Namespace, p.Name, i+1)
 			}
 		}
 	}
 	return ""
+}
+
+// Isolated reports whether a policy enforces egress on a pod with these labels.
+func Isolated(policies []*networkingv1.NetworkPolicy, podLabels map[string]string) bool {
+	return slices.ContainsFunc(policies, func(p *networkingv1.NetworkPolicy) bool {
+		return selects(p, podLabels) && limitsEgress(p)
+	})
 }
 
 func selects(p *networkingv1.NetworkPolicy, podLabels map[string]string) bool {
