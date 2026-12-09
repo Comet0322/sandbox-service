@@ -382,9 +382,9 @@ var proxyEnvNames = []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_p
 
 // withProxyEnv points the workload at the runtime's egress proxy with the
 // pod's token, and lists what it reaches directly.
-func withProxyEnv(env []corev1.EnvVar, rt *config.Runtime, token string) []corev1.EnvVar {
+func withProxyEnv(env []corev1.EnvVar, rt *config.Runtime, ticket string) []corev1.EnvVar {
 	u, _ := url.Parse(rt.Proxy.URL) // checked at load
-	proxy := (&url.URL{Scheme: "http", User: url.UserPassword("sandbox", token), Host: u.Host}).String()
+	proxy := (&url.URL{Scheme: "http", User: url.UserPassword("sandbox", ticket), Host: u.Host}).String()
 	noProxy := strings.Join(slices.Concat(rt.Proxy.NoProxy, rt.NoProxy), ",")
 	env = slices.DeleteFunc(slices.Clone(env), func(e corev1.EnvVar) bool { return slices.Contains(proxyEnvNames, e.Name) })
 	for _, n := range proxyEnvNames {

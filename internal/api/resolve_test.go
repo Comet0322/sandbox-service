@@ -14,9 +14,9 @@ import (
 	"github.com/Comet0322/sandbox-service/internal/store"
 )
 
-func resolveByToken(t *testing.T, h http.Handler, token, ip string) (int, []byte) {
+func resolveByToken(t *testing.T, h http.Handler, ticket, ip string) (int, []byte) {
 	t.Helper()
-	b, _ := json.Marshal(resolveTokenRequest{ProxyToken: token, SourceIP: ip})
+	b, _ := json.Marshal(resolveTokenRequest{ProxyTicket: ticket, SourceIP: ip})
 	req := httptest.NewRequest("POST", "/v1/resolve", bytes.NewReader(b))
 	req.Header.Set("OPEN-SANDBOX-API-KEY", resolverKey)
 	rec := httptest.NewRecorder()
@@ -85,15 +85,15 @@ func TestResolveByToken(t *testing.T) {
 	}
 
 	_, mac, _ := strings.Cut(keys.Egress(pod), ".")
-	for name, tc := range map[string]struct{ token, ip string }{
+	for name, tc := range map[string]struct{ ticket, ip string }{
 		"warm pod":   {keys.Egress(warm), ip},
 		"forged MAC": {"sbe_" + pod + "." + strings.Repeat("0", len(mac)), ip},
 		"other pod":  {"sbe_" + warm + "." + mac, ip},
 		"wrong IP":   {keys.Egress(pod), "10.9.8.6"},
 		"garbage":    {"not-a-token", ip},
 	} {
-		code, out := resolveByToken(t, h, tc.token, tc.ip)
-		if code != http.StatusNotFound || bytes.Contains(out, []byte(tc.token)) {
+		code, out := resolveByToken(t, h, tc.ticket, tc.ip)
+		if code != http.StatusNotFound || bytes.Contains(out, []byte(tc.ticket)) {
 			t.Errorf("%s: HTTP %d %s, want 404", name, code, out)
 		}
 	}
@@ -128,7 +128,7 @@ func TestResolveByTokenRequest(t *testing.T) {
 			t.Errorf("%s: HTTP %d, want 400", body, rec.Code)
 		}
 	}
-	b, _ := json.Marshal(resolveTokenRequest{ProxyToken: keys.Egress("p"), SourceIP: "10.0.0.1"})
+	b, _ := json.Marshal(resolveTokenRequest{ProxyTicket: keys.Egress("p"), SourceIP: "10.0.0.1"})
 	req := httptest.NewRequest("POST", "/v1/resolve", bytes.NewReader(b))
 	req.Header.Set("OPEN-SANDBOX-API-KEY", clientKey)
 	rec := httptest.NewRecorder()

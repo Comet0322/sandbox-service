@@ -160,14 +160,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	d.host, d.port = normalizeHost(host), port
 
-	token, ok := proxyToken(r.Header.Get("Proxy-Authorization"))
+	ticket, ok := proxyToken(r.Header.Get("Proxy-Authorization"))
 	if !ok {
 		d.reason = "no proxy credentials"
 		p.deny407(w)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), p.cfg.ResolveWait)
-	g, err := p.res.Resolve(ctx, token, d.src)
+	g, err := p.res.Resolve(ctx, ticket, d.src)
 	cancel()
 	if errors.Is(err, errUnknown) {
 		d.reason = "unknown token"

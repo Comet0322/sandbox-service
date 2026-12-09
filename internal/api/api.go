@@ -602,8 +602,8 @@ func (s *Server) resolveJSON(sb *store.Sandbox) resolveJSON {
 }
 
 type resolveTokenRequest struct {
-	ProxyToken string `json:"proxyToken"`
-	SourceIP   string `json:"sourceIp"`
+	ProxyTicket string `json:"proxyToken"`
+	SourceIP    string `json:"sourceIp"`
 }
 
 // resolveToken answers which sandbox an egress proxy token belongs to, and
@@ -615,7 +615,7 @@ func (s *Server) resolveToken(w http.ResponseWriter, r *http.Request, _ string, 
 	var req resolveTokenRequest
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil || req.ProxyToken == "" {
+	if err := dec.Decode(&req); err != nil || req.ProxyTicket == "" {
 		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "proxyToken and sourceIp are required")
 		return
 	}
@@ -626,7 +626,7 @@ func (s *Server) resolveToken(w http.ResponseWriter, r *http.Request, _ string, 
 	}
 	ip := addr.Unmap().String()
 	notFound := func() { writeErr(w, http.StatusNotFound, "NOT_FOUND", "no running sandbox has this token and address") }
-	pod, err := s.keys.ParseEgress(req.ProxyToken)
+	pod, err := s.keys.ParseEgress(req.ProxyTicket)
 	if err != nil {
 		notFound()
 		return

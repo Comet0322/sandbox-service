@@ -28,7 +28,7 @@ var errUnknown = errors.New("unknown token or address")
 // Resolver asks the service's POST /v1/resolve which sandbox a proxy token
 // belongs to.
 type Resolver interface {
-	Resolve(ctx context.Context, token, sourceIP string) (*Grant, error)
+	Resolve(ctx context.Context, ticket, sourceIP string) (*Grant, error)
 }
 
 // ServiceResolver calls the service with a resolver client's key.
@@ -38,8 +38,8 @@ type ServiceResolver struct {
 	Client *http.Client
 }
 
-func (s *ServiceResolver) Resolve(ctx context.Context, token, sourceIP string) (*Grant, error) {
-	body, _ := json.Marshal(map[string]string{"proxyToken": token, "sourceIp": sourceIP})
+func (s *ServiceResolver) Resolve(ctx context.Context, ticket, sourceIP string) (*Grant, error) {
+	body, _ := json.Marshal(map[string]string{"proxyToken": ticket, "sourceIp": sourceIP})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -95,15 +95,15 @@ type cache struct {
 	m  map[cacheKey]cacheEntry
 }
 
-type cacheKey struct{ token, ip string }
+type cacheKey struct{ ticket, ip string }
 
 type cacheEntry struct {
 	g       *Grant // nil: unknown
 	expires time.Time
 }
 
-func (c *cache) Resolve(ctx context.Context, token, ip string) (*Grant, error) {
-	k := cacheKey{token, ip}
+func (c *cache) Resolve(ctx context.Context, ticket, ip string) (*Grant, error) {
+	k := cacheKey{ticket, ip}
 	now := c.now()
 	c.mu.Lock()
 	e, ok := c.m[k]
@@ -114,7 +114,7 @@ func (c *cache) Resolve(ctx context.Context, token, ip string) (*Grant, error) {
 		}
 		return e.g, nil
 	}
-	g, err := c.next.Resolve(ctx, token, ip)
+	g, err := c.next.Resolve(ctx, ticket, ip)
 	var ttl time.Duration
 	switch {
 	case err == nil:

@@ -52,11 +52,11 @@ func TestAllowed(t *testing.T) {
 // fakeService is the service's POST /v1/resolve: one token, valid from one
 // address, and a count of calls.
 type fakeService struct {
-	token, ip string
-	domains   []string
-	calls     atomic.Int32
-	mu        sync.Mutex
-	revoked   bool
+	ticket, ip string
+	domains    []string
+	calls      atomic.Int32
+	mu         sync.Mutex
+	revoked    bool
 }
 
 func (f *fakeService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -65,12 +65,15 @@ func (f *fakeService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no", http.StatusUnauthorized)
 		return
 	}
-	var req struct{ ProxyToken, SourceIP string }
+	var req struct {
+		ProxyTicket string `json:"proxyToken"`
+		SourceIP    string `json:"sourceIp"`
+	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	f.mu.Lock()
 	revoked := f.revoked
 	f.mu.Unlock()
-	if revoked || req.ProxyToken != f.token || req.SourceIP != f.ip {
+	if revoked || req.ProxyTicket != f.ticket || req.SourceIP != f.ip {
 		http.Error(w, `{"code":"NOT_FOUND"}`, http.StatusNotFound)
 		return
 	}
@@ -90,7 +93,7 @@ type env struct {
 // blocked replaces DefaultBlocked so that a loopback upstream is reachable.
 func start(t *testing.T, lookups map[string][]string, blocked []netip.Prefix, ports []int) *env {
 	t.Helper()
-	svc := &fakeService{token: "sbe_dev-1.mac", ip: "127.0.0.1", domains: []string{"allowed.test", "*.wild.test", "private.test", "mixed.test"}}
+	svc := &fakeService{ticket: "sbe_dev-1.mac", ip: "127.0.0.1", domains: []string{"allowed.test", "*.wild.test", "private.test", "mixed.test"}}
 	hs := httptest.NewServer(svc)
 	t.Cleanup(hs.Close)
 	logs := &bytes.Buffer{}
@@ -141,8 +144,8 @@ func (e *env) logBuf() string {
 	return e.logs.String()
 }
 
-func basic(token string) string {
-	return "Basic " + base64.StdEncoding.EncodeToString([]byte("sandbox:"+token))
+func basic(ticket string) string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte("sandbox:"+ticket))
 }
 
 // connect sends a raw CONNECT and returns the status code and the open
@@ -177,7 +180,7 @@ func TestAuth407(t *testing.T) {
 	e := start(t, map[string][]string{"allowed.test": {"127.0.0.1"}}, loopbackOpen(), []int{443})
 	for name, auth := range map[string]string{
 		"missing":     "",
-		"not basic":   "Bearer " + e.svc.token,
+		"not basic":   "Bearer " + e.svc.ticket,
 		"bad base64":  "Basic !!!",
 		"no password": basic(""),
 		"wrong token": basic("sbe_dev-2.mac"),
@@ -191,7 +194,7 @@ func TestAuth407(t *testing.T) {
 	}
 	// The right token from another address: the service says 404, so 407.
 	e.svc.ip = "10.9.9.9"
-	if code, _, _ := connect(t, e.addr, "allowed.test:443", basic(e.svc.token)); code != http.StatusProxyAuthRequired {
+	if code, _, _ := connect(t, e.addr, "allowed.test:443", basic(e.svc.ticket)); code != http.StatusProxyAuthRequired {
 		t.Fatalf("token from another address: got %d, want 407", code)
 	}
 	if strings.Contains(e.logBuf(), "sbe_") {
@@ -222,7 +225,7 @@ func TestTunnelAllowedAndDenied(t *testing.T) {
 		"allowed.test": {"127.0.0.1"}, "deep.a.wild.test": {"127.0.0.1"}, "other.test": {"127.0.0.1"},
 		"private.test": {"10.1.2.3"}, "mixed.test": {"127.0.0.1", "10.1.2.3"},
 	}, loopbackOpen(), []int{port})
-	tok := basic(e.svc.token)
+	tok := basic(e.svc.ticket)
 
 	for _, target := range []string{"allowed.test", "deep.a.wild.test", "ALLOWED.test."} {
 		code, c, br := connect(t, e.addr, net.JoinHostPort(target, upPort), tok)
@@ -298,7 +301,7 @@ func TestPlainHTTPForward(t *testing.T) {
 	fmt.Sscan(upPort, &port)
 	e := start(t, map[string][]string{"allowed.test": {"127.0.0.1"}, "other.test": {"127.0.0.1"}}, loopbackOpen(), []int{port})
 
-	pu, _ := url.Parse("http://sandbox:" + e.svc.token + "@" + e.addr)
+	pu, _ := url.Parse("http://sandbox:" + e.svc.ticket + "@" + e.addr)
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}, Timeout: 10 * time.Second}
 	resp, err := client.Get("http://allowed.test:" + upPort + "/path?q=1")
 	if err != nil {
@@ -349,7 +352,7 @@ func TestCacheExpiry(t *testing.T) {
 	fmt.Sscan(upPort, &port)
 	e := start(t, map[string][]string{"allowed.test": {"127.0.0.1"}}, loopbackOpen(), []int{port})
 	target := "allowed.test:" + upPort
-	tok := basic(e.svc.token)
+	tok := basic(e.svc.ticket)
 	step := func(d time.Duration) { e.now.Add(int64(d)) }
 
 	if code, _, _ := connect(t, e.addr, target, tok); code != 200 {
