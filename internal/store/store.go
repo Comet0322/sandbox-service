@@ -165,13 +165,16 @@ type Sandbox struct {
 	PodIP           string
 	Attempts        int
 	AutoPause       bool
-	CreatedAt       time.Time
-	ExpiresAt       *time.Time
-	PausedAt        *time.Time
-	TransitionAt    time.Time
-	LastActivityAt  time.Time
-	RenewedAt       *time.Time
-	EndedAt         *time.Time
+	// EgressDomains are the domains the sandbox may reach (lower case, no
+	// trailing dot; "*.a.com" for any subdomain of a.com). Empty reaches none.
+	EgressDomains  []string
+	CreatedAt      time.Time
+	ExpiresAt      *time.Time
+	PausedAt       *time.Time
+	TransitionAt   time.Time
+	LastActivityAt time.Time
+	RenewedAt      *time.Time
+	EndedAt        *time.Time
 	// Lease is the lease token of a claim (ClaimOps); empty otherwise.
 	Lease string
 }
@@ -179,15 +182,15 @@ type Sandbox struct {
 const sandboxCols = `id, client, runtime, state, reason, message, metadata, env_sealed, idle_policy,
 	renewal_policy, coalesce(restore_snapshot, ''), generation, coalesce(pod, ''), coalesce(namespace, ''),
 	coalesce(pod_ip, ''), attempts, auto_pause, created_at, expires_at, paused_at, transition_at,
-	last_activity_at, renewed_at, ended_at`
+	last_activity_at, renewed_at, ended_at, egress_domains`
 
 func scanSandbox(row pgx.Row) (*Sandbox, error) {
 	var sb Sandbox
-	var meta, idle, renew []byte
+	var meta, idle, renew, egress []byte
 	err := row.Scan(&sb.ID, &sb.Client, &sb.Runtime, &sb.State, &sb.Reason, &sb.Message, &meta, &sb.EnvSealed,
 		&idle, &renew, &sb.RestoreSnapshot, &sb.Generation, &sb.Pod, &sb.Namespace, &sb.PodIP, &sb.Attempts,
 		&sb.AutoPause, &sb.CreatedAt, &sb.ExpiresAt, &sb.PausedAt, &sb.TransitionAt, &sb.LastActivityAt,
-		&sb.RenewedAt, &sb.EndedAt)
+		&sb.RenewedAt, &sb.EndedAt, &egress)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -196,6 +199,8 @@ func scanSandbox(row pgx.Row) (*Sandbox, error) {
 	}
 	sb.Metadata = map[string]string{}
 	_ = json.Unmarshal(meta, &sb.Metadata)
+	sb.EgressDomains = []string{}
+	_ = json.Unmarshal(egress, &sb.EgressDomains)
 	if len(idle) > 0 && string(idle) != "null" {
 		sb.IdlePolicy = &IdlePolicy{}
 		_ = json.Unmarshal(idle, sb.IdlePolicy)
@@ -233,12 +238,14 @@ func (s *Store) InsertSandbox(ctx context.Context, sb *Sandbox, idemKey string) 
 			}
 		}
 		meta, _ := json.Marshal(sb.Metadata)
+		egress, _ := json.Marshal(append([]string{}, sb.EgressDomains...))
 		_, err := tx.Exec(ctx, `INSERT INTO sandboxes (id, client, runtime, state, reason, message, metadata, env_sealed,
-			idle_policy, renewal_policy, restore_snapshot, generation, created_at, expires_at, transition_at, last_activity_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,nullif($11,''),0,$12,$13,$12,$12)`,
+			idle_policy, renewal_policy, restore_snapshot, generation, created_at, expires_at, transition_at, last_activity_at,
+			egress_domains)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,nullif($11,''),0,$12,$13,$12,$12,$14)`,
 			sb.ID, sb.Client, sb.Runtime, sb.State, sb.Reason, sb.Message, meta, sb.EnvSealed,
 			jsonOrNil(sb.IdlePolicy, sb.IdlePolicy == nil), jsonOrNil(sb.RenewalPolicy, sb.RenewalPolicy == nil),
-			sb.RestoreSnapshot, sb.CreatedAt, sb.ExpiresAt)
+			sb.RestoreSnapshot, sb.CreatedAt, sb.ExpiresAt, egress)
 		if err != nil {
 			return err
 		}

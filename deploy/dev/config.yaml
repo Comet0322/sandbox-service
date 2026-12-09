@@ -25,7 +25,7 @@ clients:
   resolver: {key_file: /etc/sandbox-service-secrets/client-resolver, resolver: true, resolve_runtimes: [generic, oma]}
 # Raise with every change to execd or runtimes (deploy/dev/up.sh rolls it out);
 # the service runs on the newest set stored in Postgres, not on this file.
-runtimes_version: 1
+runtimes_version: 2
 runtimes:
   generic:
     template: generic-pod.yaml
@@ -38,12 +38,16 @@ runtimes:
     expiry: {default: 1h, max: 24h}
     paused_ttl: 1h
     snapshot: {volume: home, include: ["."], exclude: [tmp, "**/cache"], max_size: 512Mi, retain: 1h}
+    # A create may name up to two domains; generic-cold one, so the e2e
+    # sees both sides of the cap.
+    egress: {max_domains: 2, allow_wildcard: true}
   generic-cold:
     template: generic-pod.yaml
     namespaces: [sbx-b]
     warm: 0
     max: 3
     snapshot: {volume: home, include: ["."], max_size: 512Mi}
+    egress: {max_domains: 1}
   oma:
     template: oma-pod.yaml
     execd: workload

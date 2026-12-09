@@ -199,6 +199,9 @@ type Runtime struct {
 	// trusted (OMA's) then cannot reach the gateway through a namespace-wide
 	// rule or a mistake in one.
 	ModelEgress bool `json:"model_egress"`
+	// Egress, when set, lets a create carry a networkPolicy: domains its
+	// sandbox may reach. Without it, a networkPolicy is refused.
+	Egress *EgressPolicy `json:"egress"`
 
 	Name string      `json:"-"`
 	Pod  *corev1.Pod `json:"-"`
@@ -232,6 +235,14 @@ func (r *Runtime) CreatesPerMinute() int {
 type Credential struct {
 	Container string `json:"container"`
 	Env       string `json:"env"`
+}
+
+// EgressPolicy bounds the networkPolicy a create may carry.
+type EgressPolicy struct {
+	// MaxDomains is how many domains one sandbox may name.
+	MaxDomains int `json:"max_domains"`
+	// AllowWildcard admits "*.example.com" targets.
+	AllowWildcard bool `json:"allow_wildcard"`
 }
 
 type Expiry struct {
@@ -654,6 +665,9 @@ func buildRuntime(r *Runtime, raw []byte, ex Execd, ns map[string]bool) error {
 			return fmt.Errorf("port %s covers execd's ports %d and %d", p, ex.Port, ex.Port+1)
 		}
 		r.PortSet = append(r.PortSet, pr)
+	}
+	if r.Egress != nil && r.Egress.MaxDomains < 1 {
+		return errors.New("egress.max_domains: at least 1")
 	}
 	if r.IdlePolicy != nil {
 		if r.IdlePolicy.OnIdle == "" {

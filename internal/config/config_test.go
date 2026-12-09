@@ -99,6 +99,7 @@ func TestLoadRefuses(t *testing.T) {
 		"quote":                     {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    snapshot: {volume: home, include: [\"a'b\"]}\n", "quotes"},
 		"port covers execd":         {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    ports: [\"44000-45000\"]\n", "execd"},
 		"warm over max":             {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    warm: 5\n    max: 2\n", "warm"},
+		"egress without domains":    {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    egress: {allow_wildcard: true}\n", "max_domains"},
 		"typo":                      {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    wram: 1\n", "unknown field"},
 		"max_unavailable over 100%": {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    max_unavailable: \"150%\"\n", "percentage"},
 		"max_unavailable negative":  {goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    max_unavailable: -1\n", "negative"},

@@ -19,6 +19,7 @@ var (
 		"Runtime.Namespaces": true, "Runtime.Warm": true, "Runtime.Max": true, "Runtime.MaxUnavailable": true, "Runtime.MaxCreatesPerMinute": true,
 		"Runtime.StartTimeout": true, "Runtime.WarmMaxAge": true, "Runtime.Ports": true, "Runtime.Expiry": true,
 		"Runtime.PausedTTL": true, "Runtime.IdlePolicy": true, "Runtime.ModelEgress": true,
+		"Runtime.Egress":   true,
 		"Snapshot.Include": true, "Snapshot.Exclude": true, "Snapshot.Retain": true,
 	}
 	// derivedFields are computed at load from the fields above (json:"-").

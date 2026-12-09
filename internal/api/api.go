@@ -148,15 +148,16 @@ type imageSpec struct {
 }
 
 type sandboxJSON struct {
-	ID         string            `json:"id"`
-	Image      *imageSpec        `json:"image,omitempty"`
-	SnapshotID string            `json:"snapshotId,omitempty"`
-	Status     status            `json:"status"`
-	Metadata   map[string]string `json:"metadata"`
-	Extensions map[string]string `json:"extensions"`
-	Entrypoint []string          `json:"entrypoint"`
-	ExpiresAt  string            `json:"expiresAt,omitempty"`
-	CreatedAt  string            `json:"createdAt"`
+	ID            string            `json:"id"`
+	Image         *imageSpec        `json:"image,omitempty"`
+	SnapshotID    string            `json:"snapshotId,omitempty"`
+	Status        status            `json:"status"`
+	Metadata      map[string]string `json:"metadata"`
+	Extensions    map[string]string `json:"extensions"`
+	Entrypoint    []string          `json:"entrypoint"`
+	NetworkPolicy *networkPolicy    `json:"networkPolicy,omitempty"`
+	ExpiresAt     string            `json:"expiresAt,omitempty"`
+	CreatedAt     string            `json:"createdAt"`
 }
 
 func ts(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
@@ -176,6 +177,12 @@ func (s *Server) sandboxJSON(sb *store.Sandbox, withCredential bool) sandboxJSON
 		out.Entrypoint = rt.Entrypoint()
 		if withCredential && rt.Credential != nil && sb.Pod != "" && (sb.State == store.Running || sb.State == store.Pending || sb.State == store.Resuming) {
 			out.Extensions["credential"] = s.keys.Credential(sb.Pod)
+		}
+	}
+	if len(sb.EgressDomains) > 0 {
+		out.NetworkPolicy = &networkPolicy{DefaultAction: "deny"}
+		for _, d := range sb.EgressDomains {
+			out.NetworkPolicy.Egress = append(out.NetworkPolicy.Egress, networkRule{Action: "allow", Target: d})
 		}
 	}
 	if sb.Namespace != "" {
@@ -351,9 +358,6 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 	case present(req.Volumes):
 		bad("volumes are not supported: the runtime defines the pod's volumes")
 		return
-	case present(req.NetworkPolicy):
-		bad("networkPolicy is not supported: network policy is the runtime's")
-		return
 	case req.CredentialProxy != nil && req.CredentialProxy.Enabled:
 		bad("credentialProxy is not supported")
 		return
@@ -373,9 +377,14 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 		bad(fmt.Sprintf("entrypoint %q is not the entrypoint of runtime %s (%q)", req.Entrypoint, rt.Name, rt.Entrypoint()))
 		return
 	}
+	egress, err := parseEgress(req.NetworkPolicy, rt.Egress)
+	if err != nil {
+		bad(err.Error())
+		return
+	}
 	now := s.now()
 	sb := &store.Sandbox{ID: "sbx" + secret.RandomID(12), Client: client, Runtime: rt.Name, State: store.Pending,
-		Metadata: req.Metadata, CreatedAt: now, TransitionAt: now, LastActivityAt: now}
+		Metadata: req.Metadata, EgressDomains: egress, CreatedAt: now, TransitionAt: now, LastActivityAt: now}
 	if sb.Metadata == nil {
 		sb.Metadata = map[string]string{}
 	}
