@@ -17,6 +17,7 @@ import (
 	"github.com/Comet0322/sandbox-service/internal/runtimes"
 	"github.com/Comet0322/sandbox-service/internal/secret"
 	"github.com/Comet0322/sandbox-service/internal/store"
+	"github.com/Comet0322/sandbox-service/internal/store/storetest"
 )
 
 const clientKey = "client-a-key-0123456789"
@@ -46,14 +47,11 @@ func (e engine) PodLive(_, _, _ string) bool { return e.live }
 
 func (e engine) RuntimeUnhealthy(rt *config.Runtime) string { return e.unhealthy[rt.Name] }
 
-// testStore opens the database named by SANDBOX_TEST_DATABASE_URL, or skips:
+// testStore opens a fresh database (storetest.DB), or skips:
 // a create that passes validation is recorded in Postgres.
 func testStore(t *testing.T) *store.Store {
 	t.Helper()
-	url := os.Getenv("SANDBOX_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("SANDBOX_TEST_DATABASE_URL is not set")
-	}
+	url := storetest.DB(t, "api")
 	st, err := store.Open(context.Background(), url)
 	if err != nil {
 		t.Fatal(err)

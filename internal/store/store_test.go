@@ -2,17 +2,15 @@ package store
 
 import (
 	"context"
-	"os"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/Comet0322/sandbox-service/internal/store/storetest"
 )
 
 func TestEgressDomainsRoundTrip(t *testing.T) {
-	url := os.Getenv("SANDBOX_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("SANDBOX_TEST_DATABASE_URL is not set")
-	}
+	url := storetest.DB(t, "store")
 	ctx := context.Background()
 	st, err := Open(ctx, url)
 	if err != nil {
@@ -37,10 +35,7 @@ func TestEgressDomainsRoundTrip(t *testing.T) {
 }
 
 func TestImageRoundTrip(t *testing.T) {
-	url := os.Getenv("SANDBOX_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("SANDBOX_TEST_DATABASE_URL is not set")
-	}
+	url := storetest.DB(t, "store")
 	ctx := context.Background()
 	st, err := Open(ctx, url)
 	if err != nil {

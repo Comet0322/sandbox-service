@@ -2,39 +2,12 @@ package store
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 
+	"github.com/Comet0322/sandbox-service/internal/store/storetest"
 	"github.com/jackc/pgx/v5"
-
-	"github.com/Comet0322/sandbox-service/internal/secret"
 )
-
-// testDB makes a fresh database and returns its URL.
-func testDB(t *testing.T) string {
-	t.Helper()
-	admin := os.Getenv("SANDBOX_TEST_POSTGRES")
-	if admin == "" {
-		t.Skip("SANDBOX_TEST_POSTGRES not set (a Postgres URL this test may create databases with)")
-	}
-	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close(ctx)
-	name := "guard_" + strings.ToLower(secret.RandomID(6))
-	if _, err := conn.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		t.Fatal(err)
-	}
-	i := strings.LastIndex(admin, "/")
-	q := ""
-	if j := strings.Index(admin[i:], "?"); j >= 0 {
-		q = admin[i+j:]
-	}
-	return admin[:i+1] + name + q
-}
 
 // legacy connects as v0.1.0 does: pgx with the URL as given, no
 // application_name.
@@ -53,7 +26,7 @@ func legacy(t *testing.T, url string) *pgx.Conn {
 // the service's user and clears, for good, once none is.
 func TestUpgradeGuardFromV010(t *testing.T) {
 	ctx := context.Background()
-	url := testDB(t)
+	url := storetest.DB(t, "guard")
 	old := legacy(t, url) // a v0.1.0 replica, before and after the upgrade
 	st, err := Open(ctx, url)
 	if err != nil {
@@ -91,7 +64,7 @@ func TestUpgradeGuardFromV010(t *testing.T) {
 // stored) never gets the guard, whoever else is connected.
 func TestNoUpgradeGuardFromV020(t *testing.T) {
 	ctx := context.Background()
-	url := testDB(t)
+	url := storetest.DB(t, "guard")
 	v020, err := open(ctx, url, 3)
 	if err != nil {
 		t.Fatal(err)
