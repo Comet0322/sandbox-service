@@ -56,6 +56,9 @@ runtimes_version: 1
 runtimes:
   strict:
     template: strict-pod.yaml
+    # Set explicitly: the default is workload, which also needs 44773 in
+    # INGRESS_PORTS (see README). Sidecar keeps INGRESS_PORTS=44772.
+    execd: sidecar
     namespaces: [strict-sandboxes]
     # Its pods call the model gateway themselves.
     model_egress: true
