@@ -220,3 +220,21 @@ flag stays off in every deployment until PR1d is live.
 - The NetworkPolicy subset check covers the shapes listed in PR1d's unit test,
   not every NetworkPolicy shape. Unknown shapes count as "allows more"
   (fail closed).
+
+## Dev cluster
+
+This work has its own kind cluster, `sandbox-egress` (node image
+`kindest/node:v1.34.0`, as `sandbox-dev`; default kindnet, which enforces
+NetworkPolicy, checked with a deny-all probe). Never touch `sandbox-dev`.
+Its kubeconfig is a separate file, so the shared default context is never
+switched: run every command with
+`export PATH=$HOME/go/bin:$PATH KUBECONFIG=$HOME/.kube/kind-sandbox-egress.yaml KIND_CLUSTER=sandbox-egress`.
+With `KIND_CLUSTER` set, `deploy/dev/up.sh`, `doctor.sh`, `api.sh`,
+`test/e2e/run.sh`, `test/sdk/run.sh` and `test/oma/run.sh` use the secrets
+in `deploy/dev/.state-sandbox-egress` (sandbox-dev keeps `.state`). The API
+is the node's port 30890 (`kubectl get nodes -o wide`). The suites still
+port-forward the gateway to host port 18091, the port sandbox-dev's suites
+also use, so do not run them while another session runs its suites. `up.sh` also
+retags the shared local images `sandbox-service:dev` and `sandbox-execd:dev`.
+Recreate it with `kind create cluster --name sandbox-egress --image kindest/node:v1.34.0 --kubeconfig $KUBECONFIG`
+and then `deploy/dev/up.sh`.
