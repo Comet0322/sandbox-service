@@ -34,6 +34,7 @@ spec:
 
 const baseRuntime = `    template: pod.yaml
     container: work
+    execd: sidecar
     namespaces: [a]
     credential: {env: TOKEN}
     snapshot: {volume: home, include: [.], max_size: 1Gi}
@@ -115,7 +116,8 @@ func TestPodHashFollowsThePod(t *testing.T) {
 		{"execd image", `{image: example/execd:2}`, renderTemplate, baseRuntime, true},
 		{"execd pull policy", `{image: example/execd:1, image_pull_policy: Always}`, renderTemplate, baseRuntime, true},
 		{"execd port", `{image: example/execd:1, port: 45000}`, renderTemplate, baseRuntime, true},
-		{"execd mode", execd, renderTemplate, add("execd: workload"), true},
+		{"execd mode", execd, renderTemplate, strings.Replace(baseRuntime, "execd: sidecar", "execd: workload", 1), true},
+		{"execd mode by default (workload)", execd, renderTemplate, strings.Replace(baseRuntime, "    execd: sidecar\n", "", 1), true},
 		{"container", execd, strings.Replace(renderTemplate, "      image: example/side:1", "      image: example/side:1\n      command: [sleep, infinity]\n      securityContext: {runAsUser: 1002}\n      volumeMounts: [{name: home, mountPath: /home/pod}]", 1), strings.Replace(baseRuntime, "container: work", "container: side", 1), true},
 		{"credential env", execd, renderTemplate, strings.Replace(baseRuntime, "{env: TOKEN}", "{env: OTHER}", 1), true},
 		{"credential container", execd, renderTemplate, strings.Replace(baseRuntime, "{env: TOKEN}", "{env: TOKEN, container: side}", 1), true},

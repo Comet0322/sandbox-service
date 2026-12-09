@@ -77,6 +77,7 @@ runtimes:
   # snapshots. The manager authenticates the daemon with the credential.
   multica-clean:
     template: multica-pod.yaml
+    execd: sidecar
     namespaces: [team-a-sandboxes, team-b-sandboxes]
     # Its pods call the model gateway themselves (RUNTIME_EGRESS in the
     # namespace bundle, deploy/examples/egress-multica.yaml).
@@ -100,6 +101,7 @@ runtimes:
   # The same pods for pool tasks; the manager decides who shares a pod.
   multica-pool:
     template: multica-pod.yaml
+    execd: sidecar
     namespaces: [team-a-sandboxes, team-b-sandboxes]
     # Its pods call the model gateway themselves (RUNTIME_EGRESS in the
     # namespace bundle, deploy/examples/egress-multica.yaml).

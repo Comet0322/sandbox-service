@@ -236,10 +236,11 @@ type Client struct {
 // Runtime is one kind of sandbox.
 type Runtime struct {
 	Template string `json:"template"`
-	// Execd is where clients' commands run: "sidecar" (default) runs them in
-	// execd's own container, beside the workload; "workload" puts execd
-	// into the workload container, so commands run there (OMA's harness
-	// needs this). Either way a sidecar execd serves the service's snapshots.
+	// Execd is where clients' commands run: "workload" (default, as
+	// OpenSandbox's Kubernetes provider) puts execd into the workload
+	// container, so commands run there and the template must give its
+	// command; "sidecar" runs them in execd's own container, beside the
+	// workload. Either way a sidecar execd serves the service's snapshots.
 	Execd string `json:"execd"`
 	// Start, with execd: workload, is when the workload's command starts:
 	// "" (with the pod) or "on_bind" (when a sandbox takes the pod, with the
@@ -781,7 +782,10 @@ func buildRuntime(r *Runtime, raw []byte, ex Execd, proxy *EgressProxy, ns map[s
 	if r.ExpiryDefault() > r.ExpiryMax() {
 		return errors.New("expiry.default exceeds expiry.max")
 	}
-	if r.Execd != "" && r.Execd != "sidecar" && r.Execd != "workload" {
+	if r.Execd == "" {
+		r.Execd = "workload"
+	}
+	if r.Execd != "sidecar" && r.Execd != "workload" {
 		return fmt.Errorf("execd %q: sidecar or workload", r.Execd)
 	}
 	if r.Start != "" && (r.Start != "on_bind" || !r.InWorkload()) {

@@ -116,7 +116,7 @@ func envNames(env []corev1.EnvVar) []string {
 // the new workload container and the service's layer, nothing else of the
 // template's containers or volumes.
 func TestRenderOverrideKeepsOnlyTheServiceLayer(t *testing.T) {
-	c := loadOverride(t, "")
+	c := loadOverride(t, "    execd: sidecar\n")
 	o := &kube.Workload{Image: "python:3.12-alpine", Command: []string{"python", "-m", "http.server", "8000"}}
 	pd := renderOverride(t, c, o)
 	s := pd.Spec
@@ -190,7 +190,7 @@ func TestRenderOverrideInjectedExecd(t *testing.T) {
 // TestRenderWithoutOverrideKeepsTheTemplate: the runtime's own pod is
 // unchanged by the override path.
 func TestRenderWithoutOverrideKeepsTheTemplate(t *testing.T) {
-	pd := renderOverride(t, loadOverride(t, ""), nil)
+	pd := renderOverride(t, loadOverride(t, "    execd: sidecar\n"), nil)
 	if got := names(pd.Spec.Containers, func(c corev1.Container) string { return c.Name }); !slices.Equal(got, []string{"work", "side", config.ExecdContainer}) {
 		t.Fatalf("containers %v", got)
 	}

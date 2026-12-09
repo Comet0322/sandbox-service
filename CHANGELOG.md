@@ -26,6 +26,26 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ### Changed
 
+- **Breaking:** a runtime's `execd` defaults to `workload`, as
+  OpenSandbox's Kubernetes provider: execd runs as the workload
+  container's init and clients' commands run in the workload's image. A
+  runtime without an `execd` value now gets workload mode, and its
+  template must give the workload container's `command`, or the runtime
+  set is refused at load. Set `execd: sidecar` to keep the old behaviour
+  (`deploy/examples` does for its Multica runtimes, `deploy/dev` for
+  `generic` and `generic-cold`).
+  - **Pod hash:** it covers the mode as written, so a runtime that had no
+    `execd` value gets a new hash: its warm pods are replaced (with
+    workload-mode pods, or, once `execd: sidecar` is added, with pods
+    like the old ones). Bound pods stay until their sandbox ends or
+    pauses; a resume renders the runtime's current mode. Runtimes that
+    already set `execd` keep their hash.
+  - **Rollout:** while the stored runtime set has a runtime without
+    `execd`, old and new replicas read it as different modes and hashes
+    and replace each other's warm pods (ADR 0004). Either set `execd` on
+    every runtime and raise `runtimes_version` before the rollout (then a
+    rolling update), or roll out with `Recreate`.
+
 - A pause stops (`SIGSTOP`) the sandbox's processes before its snapshot,
   through the execd clients use, so nothing writes while tar runs; a file
   that changes anyway fails the pause. Once they are stopped, a failed

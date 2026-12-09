@@ -40,10 +40,13 @@ clients:
   egress-proxy: {key_file: /etc/sandbox-service-secrets/client-egress-proxy, resolver: true}
 # Raise with every change to execd or runtimes (deploy/dev/up.sh rolls it out);
 # the service runs on the newest set stored in Postgres, not on this file.
-runtimes_version: 4
+runtimes_version: 5
 runtimes:
   generic:
     template: generic-pod.yaml
+    # Clients' commands in execd's own container: the e2e's sidecar mode
+    # (oma and multica cover workload, the default).
+    execd: sidecar
     namespaces: [sbx-c, sbx-a, sbx-b]
     warm: 2
     max: 10
@@ -58,6 +61,7 @@ runtimes:
     egress: {max_domains: 2, allow_wildcard: true}
   generic-cold:
     template: generic-pod.yaml
+    execd: sidecar
     namespaces: [sbx-b]
     warm: 0
     max: 3

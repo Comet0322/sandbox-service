@@ -416,7 +416,7 @@ CHANGELOG). Where it differs:
 | Setting | Meaning |
 | --- | --- |
 | `template` | The workload pod. |
-| `execd` | `sidecar` (default): clients' commands run in execd's container. `workload`: execd is copied into the workload container and becomes its init process, running the workload's `command` as its entrypoint, so clients' commands run in the workload's image (OMA). The template must give the container's `command`. |
+| `execd` | `workload` (default, as OpenSandbox's Kubernetes provider): execd is copied into the workload container and becomes its init process, running the workload's `command` as its entrypoint, so clients' commands run in the workload's image (OMA). The template must give the container's `command`. `sidecar`: clients' commands run in execd's own container, beside the workload (for a template without a command, or a workload image execd cannot run in). |
 | `start` | With `execd: workload`, `on_bind` starts the workload's command only when a sandbox takes the pod, with the create's `env`: a warm pod waits with its image pulled and execd up, but without the workload running (Multica: the daemon's token comes with the create). A liveness probe in the template must pass before the workload starts. |
 | `namespaces` | Where its pods go, in order. |
 | `warm`, `max` | Ready pods kept for creates; most pods at once, warm ones included. Warm top-up counts pods still being deleted. |

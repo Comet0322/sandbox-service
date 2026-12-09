@@ -351,7 +351,7 @@ Settled: the manager checkpoints at a task's end through the API (`POST /sandbox
 
 ## Notes from the build (2026-12-04)
 
-- **execd modes.** `execd: sidecar` (default) runs clients' commands in execd's own container; `execd: workload` copies execd into the workload container (an init container) and starts it beside the workload's command, so commands run in the workload's image, as OMA needs. A sidecar execd on port 44773 always serves the service's snapshots, since a workload image may lack GNU tar, zstd and curl.
+- **execd modes.** `execd: sidecar` runs clients' commands in execd's own container; `execd: workload` (the default, as OpenSandbox's Kubernetes provider) copies execd into the workload container (an init container) and starts it beside the workload's command, so commands run in the workload's image, as OMA needs. A sidecar execd on port 44773 always serves the service's snapshots, since a workload image may lack GNU tar, zstd and curl.
 - **Credential** is derived from the pod's name, so any replica returns it; it changes with every incarnation.
 - **Leases**: a replica holds a sandbox in flight for 30 seconds, extended while it works; a replica that dies leaves the work to another when the lease runs out.
 - **Snapshots** list the include paths' top-level entries (never the volume root), stage the archive under execd's `/tmp` (sized for `max_size`), and upload with its length; `**/x` excludes `x` at any depth, as in `.gitignore`.
