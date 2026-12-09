@@ -28,8 +28,9 @@ type snapResult struct {
 // an archive above max. Names travel NUL-separated and verbatim, so a file
 // the workload names "--exclude=x" or with a newline stays a file name. The
 // configured paths reach the shell as quoted literals; config.checkRelPath
-// refuses quotes, $ and backslashes.
-func snapshotScript(rt *config.Runtime) string {
+// refuses quotes, $ and backslashes. A strict archive (a pause's, taken
+// after stopWorkload) fails when tar finds a file changing (exit 1).
+func snapshotScript(rt *config.Runtime, strict bool) string {
 	sn := rt.Snapshot
 	q := func(s string) string { return "'" + s + "'" }
 	var adds, topEx, ex []string
@@ -57,6 +58,10 @@ func snapshotScript(rt *config.Runtime) string {
 	if len(topEx) > 0 {
 		skip = "\n  case \"$1\" in " + strings.Join(topEx, "|") + ") return 0 ;; esac"
 	}
+	tarOK, quiet := 1, "--warning=no-file-changed "
+	if strict {
+		tarOK, quiet = 0, ""
+	}
 	return fmt.Sprintf(`set -eu
 cd "$SNAPSHOT_DIR"
 work=$(mktemp -d "${SNAPSHOT_TMP:-/tmp}/snapshot.XXXXXX")
@@ -70,14 +75,71 @@ add() {
 }
 %s
 rc=0
-tar --zstd --null --verbatim-files-from --anchored --wildcards --warning=no-file-changed %s -cpf "$out" -T "$list" || rc=$?
-if [ "$rc" -gt 1 ]; then echo "tar failed with code $rc" >&2; exit "$rc"; fi
+tar --zstd --null --verbatim-files-from --anchored --wildcards %s%s -cpf "$out" -T "$list" || rc=$?
+if [ "$rc" -gt %d ]; then echo "tar failed with code $rc" >&2; exit "$rc"; fi
 size=$(stat -c %%s "$out")
 if [ "$size" -gt %d ]; then echo "SNAPSHOT_TOO_LARGE size=$size" >&2; exit 3; fi
 sum=$(sha256sum "$out" | cut -d' ' -f1)
 curl -sfS --retry 2 -T "$out" "$SNAPSHOT_URL"
 echo "SNAPSHOT size=$size sha256=$sum"
-`, skip, strings.Join(adds, "\n"), strings.Join(ex, " "), rt.MaxBytes)
+`, skip, strings.Join(adds, "\n"), quiet, strings.Join(ex, " "), tarOK, rt.MaxBytes)
+}
+
+// stopScript stops (SIGSTOP) every process that descends from STOP_ROOT
+// (default 1, execd as the container's init) except itself and its
+// ancestors, until none is left running. Stopped rather than killed: in
+// workload mode execd ends the container when its entrypoint exits, and the
+// pod watch would delete the pod under the snapshot. A pause deletes the pod
+// afterwards, so nothing is continued. Shell builtins only, so the scan
+// forks nothing it would have to tell apart.
+const stopScript = `root=${STOP_ROOT:-1}
+info() {
+  IFS= read -r l 2>/dev/null < "/proc/$1/stat" || return 1
+  set -- ${l##*') '}
+  st=$1 pp=$2
+}
+keep=" 1 $$ "
+p=$$
+while info "$p" && [ "$pp" -gt 1 ]; do keep="$keep$pp "; p=$pp; done
+round=0
+while :; do
+  left=0
+  for d in /proc/[0-9]*; do
+    p=${d#/proc/}
+    case $keep in *" $p "*) continue ;; esac
+    info "$p" || continue
+    case $st in T|t|Z|X) continue ;; esac
+    q=$p hit=
+    while :; do
+      if [ "$q" = "$root" ]; then hit=1; break; fi
+      if [ "$q" = "$$" ] || [ "$q" -le 1 ] || ! info "$q"; then break; fi
+      q=$pp
+    done
+    [ -n "$hit" ] || continue
+    kill -STOP "$p" 2>/dev/null
+    left=$((left+1))
+  done
+  [ "$left" -eq 0 ] && break
+  round=$((round+1))
+  if [ "$round" -ge 20 ]; then echo "$left processes could not be stopped" >&2; exit 1; fi
+done
+echo STOPPED`
+
+// stopWorkload stops every process of the sandbox that execd's container
+// shares a PID namespace with, before a pause's snapshot, so nothing writes
+// while tar runs. It goes through the execd clients use: in workload mode
+// that is the workload container's own; in sidecar mode it is the sidecar,
+// whose processes are the clients' commands (the template's own container
+// is out of its reach).
+func (e *Engine) stopWorkload(ctx context.Context, sb *store.Sandbox, rt *config.Runtime, ip string) error {
+	res, err := e.ex.Run(ctx, e.clientBase(rt, ip), e.keys.Execd(sb.ID, sb.Generation), stopScript, nil, time.Minute)
+	if err != nil {
+		return fmt.Errorf("stop the workload: execd: %w", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "STOPPED") {
+		return fmt.Errorf("stop the workload: exited with %d: %s", res.ExitCode, lastLine(res.Stderr))
+	}
+	return nil
 }
 
 func quoteAll(xs []string) []string {
@@ -88,8 +150,9 @@ func quoteAll(xs []string) []string {
 	return out
 }
 
-// takeSnapshot archives a running sandbox's declared files to key.
-func (e *Engine) takeSnapshot(ctx context.Context, sb *store.Sandbox, rt *config.Runtime, ip, key string) (*snapResult, error) {
+// takeSnapshot archives a running sandbox's declared files to key; strict
+// as in snapshotScript.
+func (e *Engine) takeSnapshot(ctx context.Context, sb *store.Sandbox, rt *config.Runtime, ip, key string, strict bool) (*snapResult, error) {
 	if rt.Snapshot == nil {
 		return nil, errors.New("the runtime keeps no snapshot")
 	}
@@ -98,7 +161,7 @@ func (e *Engine) takeSnapshot(ctx context.Context, sb *store.Sandbox, rt *config
 	if err != nil {
 		return nil, fmt.Errorf("presign: %w", err)
 	}
-	res, err := e.ex.Run(ctx, e.serviceBase(rt, ip), e.keys.Execd(sb.ID, sb.Generation), snapshotScript(rt),
+	res, err := e.ex.Run(ctx, e.serviceBase(rt, ip), e.keys.Execd(sb.ID, sb.Generation), snapshotScript(rt, strict),
 		map[string]string{"SNAPSHOT_URL": url, "SNAPSHOT_DIR": rt.SnapshotMount}, snapshotTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("execd: %w", err)
@@ -179,7 +242,7 @@ func (e *Engine) snapshotOp(ctx context.Context, sn *store.Snapshot) {
 		failed("the runtime is no longer configured")
 		return
 	}
-	res, err := e.takeSnapshot(ctx, sb, rt, sb.PodIP, sn.ObjectKey)
+	res, err := e.takeSnapshot(ctx, sb, rt, sb.PodIP, sn.ObjectKey, false)
 	if err != nil {
 		failed(err.Error())
 		return

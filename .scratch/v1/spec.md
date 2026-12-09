@@ -193,11 +193,11 @@ The same archive as a pause's step 1 and 2 below, while the sandbox keeps runnin
 
 ### Pause
 
-1. `Pausing`. Snapshot through execd: list the included top-level entries minus the excluded ones (lab rule 2: never the volume root), `tar --zstd` into execd's `/tmp`, refuse above `max_size`, `PUT` it to a presigned URL with its `Content-Length` (lab rule 3).
+1. `Pausing`. Stop (`SIGSTOP`) every process execd's PID namespace holds but execd itself, through the execd clients use (the workload container's in workload mode, the sidecar's in sidecar mode, where the template's own container stays out of reach), so nothing writes while tar runs; tar's "file changed" (exit 1) then fails the pause. Stopped, not killed: in workload mode execd ends the container when its entrypoint exits. Snapshot through execd: list the included top-level entries minus the excluded ones (lab rule 2: never the volume root), `tar --zstd` into execd's `/tmp`, refuse above `max_size`, `PUT` it to a presigned URL with its `Content-Length` (lab rule 3).
 2. Record the snapshot (object key, size, digest, generation).
 3. Delete the pod. `Paused`.
 
-A failure in 1 or 2 leaves the sandbox `Running` with the reason (as OpenSandbox). An auto-pause is cancelled when a request arrives before step 3.
+A failure before the stop leaves the sandbox `Running` with the reason (as OpenSandbox); once its processes are stopped, a failure in 1 or 2 deletes the pod and leaves it `Failed` (`PAUSE_FAILED`). An auto-pause is cancelled when a request arrives before the stop.
 
 ### Resume
 

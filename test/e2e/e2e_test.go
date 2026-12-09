@@ -339,6 +339,10 @@ func TestSnapshotPauseResume(t *testing.T) {
 	sb := a.create(map[string]any{"env": map[string]string{"FOO": "bar"}})
 	run := a.wait(sb.ID, "Running", 60*time.Second)
 	a.run(sb.ID, workload)
+	// A writer that runs on through the pause: the pause stops it before
+	// tar, so the restored file holds whole lines only.
+	a.run(sb.ID, `cd /home/work; (while :; do printf '0123456789abcdef\n' >> proj/log; sleep 0.01; done) >/dev/null 2>&1 &
+sleep 1; [ -s proj/log ] && echo writing`)
 	cred1 := run.Extensions["credential"]
 	pod1 := adminPod(t, sb.ID)
 
@@ -387,8 +391,10 @@ func TestSnapshotPauseResume(t *testing.T) {
 	if gen, _ := strconv.Atoi(res.Extensions["generation"]); gen < 2 || res.Extensions["credential"] == cred1 {
 		t.Fatalf("resume kept generation or credential: %v", res.Extensions)
 	}
-	out2 := a.run(sb.ID, check)
-	for _, want := range []string{"unpushed", "600", "src/main.go", "cache-absent", "tmp-absent", "FOO=bar"} {
+	out2 := a.run(sb.ID, check+`
+n=$(wc -c < proj/log); bad=$(grep -cvx 0123456789abcdef proj/log || true)
+[ "$n" -gt 0 ] && [ $((n % 17)) -eq 0 ] && [ "$bad" = 0 ] && echo log-whole || echo "log-torn n=$n bad=$bad"`)
+	for _, want := range []string{"unpushed", "600", "src/main.go", "cache-absent", "tmp-absent", "FOO=bar", "log-whole"} {
 		if !strings.Contains(out2, want) {
 			t.Fatalf("after resume, missing %q in:\n%s", want, out2)
 		}

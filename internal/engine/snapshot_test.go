@@ -8,9 +8,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/Comet0322/sandbox-service/internal/config"
 	"github.com/Comet0322/sandbox-service/internal/kube"
@@ -97,7 +100,7 @@ func TestSnapshotRoundTrip(t *testing.T) {
 		Exclude: []string{".multica", ".claude/skills", "**/node_modules"},
 	}, MaxBytes: 10 << 20}
 	srv, got := objectServer(t)
-	out, errOut, err := run(t, snapshotScript(rt), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o")
+	out, errOut, err := run(t, snapshotScript(rt, false), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o")
 	if err != nil {
 		t.Fatalf("snapshot: %v\n%s\n%s", err, out, errOut)
 	}
@@ -134,7 +137,7 @@ func TestSnapshotDotAndTooLarge(t *testing.T) {
 	write(t, filepath.Join(src, ".hidden/b"), "b", 0o600)
 	srv, got := objectServer(t)
 	rt := &config.Runtime{Snapshot: &config.Snapshot{Include: []string{"."}}, MaxBytes: 10 << 20}
-	if out, e, err := run(t, snapshotScript(rt), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err != nil {
+	if out, e, err := run(t, snapshotScript(rt, false), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err != nil {
 		t.Fatalf("%v %s %s", err, out, e)
 	}
 	cmd := exec.Command("/bin/sh", "-c", "zstd -dc | tar -tf -")
@@ -144,7 +147,7 @@ func TestSnapshotDotAndTooLarge(t *testing.T) {
 		t.Fatalf("archive lists %q", names)
 	}
 	rt.MaxBytes = 10
-	_, errOut, err := run(t, snapshotScript(rt), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o")
+	_, errOut, err := run(t, snapshotScript(rt, false), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o")
 	if err == nil || !strings.Contains(errOut, "SNAPSHOT_TOO_LARGE") {
 		t.Fatalf("an oversized snapshot passed: %v %s", err, errOut)
 	}
@@ -161,7 +164,7 @@ func TestSnapshotTopLevelOddNames(t *testing.T) {
 	write(t, filepath.Join(src, "tmp/x"), "x", 0o600)
 	srv, _ := objectServer(t)
 	rt := &config.Runtime{Snapshot: &config.Snapshot{Include: []string{"."}, Exclude: []string{"tmp"}}, MaxBytes: 10 << 20}
-	if out, e, err := run(t, snapshotScript(rt), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err != nil {
+	if out, e, err := run(t, snapshotScript(rt, false), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err != nil {
 		t.Fatalf("%v %s %s", err, out, e)
 	}
 	if out, e, err := run(t, kube.RestoreScript, "SNAPSHOT_DIR="+dst, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err != nil {
@@ -170,4 +173,103 @@ func TestSnapshotTopLevelOddNames(t *testing.T) {
 	if g := strings.Join(files(t, dst), ","); g != "--directory=..,-C,keep" {
 		t.Fatalf("restored %s", g)
 	}
+}
+
+// TestPauseStopsWritersBeforeTar runs stopScript on writers under a parent
+// shell (STOP_ROOT; in a pod it is execd, PID 1), then a pause's strict
+// archive: the writers are stopped, the file holds still, and the restored
+// copy is the file as it was, in whole lines.
+func TestPauseStopsWritersBeforeTar(t *testing.T) {
+	if _, err := exec.LookPath("zstd"); err != nil {
+		t.Skip("zstd not installed")
+	}
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("no /proc")
+	}
+	src, dst, tmp := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(src, "w"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const line = "0123456789abcdef\n"
+	w := `while :; do printf '0123456789abcdef\n' >> "$F"; done`
+	parent := exec.Command("/bin/sh", "-c", w+" & "+w+" & wait")
+	parent.Env = append(os.Environ(), "F="+filepath.Join(src, "w/log"))
+	parent.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := parent.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-parent.Process.Pid, syscall.SIGKILL); _ = parent.Wait() })
+	for i := 0; ; i++ {
+		if fi, err := os.Stat(filepath.Join(src, "w/log")); err == nil && fi.Size() > 4096 {
+			break
+		}
+		if i > 200 {
+			t.Fatal("the writers wrote nothing")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	out, errOut, err := run(t, stopScript, "STOP_ROOT="+strconv.Itoa(parent.Process.Pid))
+	if err != nil || !strings.Contains(out, "STOPPED") {
+		t.Fatalf("stop: %v\n%s\n%s", err, out, errOut)
+	}
+	// The parent and both writers are stopped (T), none is left running.
+	stopped := 0
+	for _, d := range must(filepath.Glob("/proc/[0-9]*")) {
+		b, err := os.ReadFile(d + "/stat")
+		if err != nil {
+			continue
+		}
+		f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+2:]))
+		if pgid, _ := strconv.Atoi(f[2]); pgid != parent.Process.Pid {
+			continue
+		}
+		if f[0] != "T" {
+			t.Fatalf("%s is %s after the stop, want T", d, f[0])
+		}
+		stopped++
+	}
+	if stopped < 3 {
+		t.Fatalf("%d processes stopped, want the parent and two writers", stopped)
+	}
+	before, _ := os.ReadFile(filepath.Join(src, "w/log"))
+	time.Sleep(100 * time.Millisecond)
+	if after, _ := os.ReadFile(filepath.Join(src, "w/log")); len(after) != len(before) {
+		t.Fatalf("the file still grows after the stop: %d → %d", len(before), len(after))
+	}
+
+	rt := &config.Runtime{Snapshot: &config.Snapshot{Include: []string{"w"}}, MaxBytes: 1 << 30}
+	srv, _ := objectServer(t)
+	if out, errOut, err := run(t, snapshotScript(rt, true), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err != nil {
+		t.Fatalf("snapshot: %v\n%s\n%s", err, out, errOut)
+	}
+	if out, errOut, err := run(t, kube.RestoreScript, "SNAPSHOT_DIR="+dst, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err != nil {
+		t.Fatalf("restore: %v\n%s\n%s", err, out, errOut)
+	}
+	got, _ := os.ReadFile(filepath.Join(dst, "w/log"))
+	if string(got) != string(before) {
+		t.Fatalf("restored %d bytes, the stopped file has %d", len(got), len(before))
+	}
+	if len(got)%len(line) != 0 || strings.Count(string(got), line) != len(got)/len(line) {
+		t.Fatalf("the restored file has a torn line")
+	}
+}
+
+// TestPauseArchiveRefusesChangingFiles: only a pause's archive treats tar's
+// "file changed as we read it" (exit 1) as a failure.
+func TestPauseArchiveRefusesChangingFiles(t *testing.T) {
+	rt := &config.Runtime{Snapshot: &config.Snapshot{Include: []string{"w"}}, MaxBytes: 1}
+	if s := snapshotScript(rt, false); !strings.Contains(s, "--warning=no-file-changed") || !strings.Contains(s, `if [ "$rc" -gt 1 ]`) {
+		t.Fatalf("a client snapshot must tolerate changing files:\n%s", s)
+	}
+	if s := snapshotScript(rt, true); strings.Contains(s, "no-file-changed") || !strings.Contains(s, `if [ "$rc" -gt 0 ]`) {
+		t.Fatalf("a pause's archive must refuse changing files:\n%s", s)
+	}
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
 }

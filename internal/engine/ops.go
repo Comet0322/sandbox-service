@@ -248,12 +248,13 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		sb.State, sb.Reason, sb.Message = store.Running, reason, msg
 		return e.st.SaveOp(ctx, sb, sb.Lease, true)
 	}
-	lostPod := func(msg string) error {
+	fail := func(reason, msg string) error {
 		_ = e.deletePod(ctx, sb.Namespace, sb.Pod, msg)
-		sb.State, sb.Reason, sb.Message = store.Failed, ReasonPodLost, msg
+		sb.State, sb.Reason, sb.Message = store.Failed, reason, msg
 		sb.Pod, sb.Namespace, sb.PodIP = "", "", ""
 		return e.st.SaveOp(ctx, sb, sb.Lease, true)
 	}
+	lostPod := func(msg string) error { return fail(ReasonPodLost, msg) }
 	if rt.Snapshot == nil {
 		return back(ReasonPauseFailed, "the runtime keeps no snapshot")
 	}
@@ -298,7 +299,13 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 	if err := e.st.InsertPauseSnapshot(ctx, sn); err != nil {
 		return err
 	}
-	res, err := e.takeSnapshot(ctx, sb, rt, p.IP, sn.ObjectKey)
+	// From here the workload's processes are stopped: the sandbox can no
+	// longer go back to Running, and activity no longer cancels the pause.
+	err = e.stopWorkload(ctx, sb, rt, p.IP)
+	var res *snapResult
+	if err == nil {
+		res, err = e.takeSnapshot(ctx, sb, rt, p.IP, sn.ObjectKey, true)
+	}
 	if err != nil {
 		sn.State, sn.Reason, sn.Message = store.SnapFailed, "FAILED", err.Error()
 		_, _ = e.st.FinishSnapshot(ctx, sn)
@@ -306,12 +313,7 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		if p, perr := alive(); perr == nil && p == nil {
 			return lostPod("the pod was lost while pausing")
 		}
-		return back(ReasonPauseFailed, err.Error())
-	}
-	if e.activeSince(ctx, sb) {
-		sn.State, sn.Reason = store.SnapFailed, "CANCELLED"
-		_, _ = e.st.FinishSnapshot(ctx, sn)
-		return back(ReasonPauseAborted, "activity arrived while pausing")
+		return fail(ReasonPauseFailed, err.Error())
 	}
 	sn.State, sn.Size, sn.SHA256 = store.SnapReady, &res.Size, res.SHA256
 	if _, err := e.st.FinishSnapshot(ctx, sn); err != nil {
