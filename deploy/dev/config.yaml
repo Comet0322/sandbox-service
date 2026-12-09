@@ -17,6 +17,9 @@ execd: {image: sandbox-execd:dev, image_pull_policy: Never}
 egress_proxy:
   url: http://egress-proxy.sandbox-system.svc:3128
   no_proxy: [localhost, 127.0.0.1, "::1", .svc, .cluster.local, 10.96.0.0/12, 10.244.0.0/16, minio.sandbox-system.svc]
+# The NetworkPolicies up.sh renders: the service checks them (see
+# docs/DEPLOYMENT.md "Egress").
+network_policy: {service_namespace: sandbox-system, object_store_namespace: sandbox-system}
 namespaces:
   # sbx-c has no RoleBinding: every create there is refused, so it shows as
   # unhealthy and placement skips it.
@@ -33,7 +36,7 @@ clients:
   egress-proxy: {key_file: /etc/sandbox-service-secrets/client-egress-proxy, resolver: true}
 # Raise with every change to execd or runtimes (deploy/dev/up.sh rolls it out);
 # the service runs on the newest set stored in Postgres, not on this file.
-runtimes_version: 3
+runtimes_version: 4
 runtimes:
   generic:
     template: generic-pod.yaml
@@ -59,6 +62,9 @@ runtimes:
   oma:
     template: oma-pod.yaml
     execd: workload
+    # up.sh writes it, and gives it to render.sh as the oma RUNTIME_EGRESS.
+    infra_egress: egress-oma.yaml
+    no_proxy: [172.16.0.0/12]
     namespaces: [sbx-b]
     warm: 1
     max: 4
@@ -73,6 +79,8 @@ runtimes:
     template: multica-pod.yaml
     execd: workload
     start: on_bind
+    # up.sh writes it, and gives it to render.sh as the multica RUNTIME_EGRESS.
+    infra_egress: egress-multica.yaml
     namespaces: [sbx-a, sbx-b]
     # The manager listens on the kind network's gateway (up.sh puts it in
     # multica-pod.yaml); docker gives that network an address in here.

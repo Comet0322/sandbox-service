@@ -1,6 +1,7 @@
 // Package kube creates, watches and deletes the service's pods in its
 // namespaces. It needs, per namespace: pods create, delete, get, list and
-// watch, and get on the anchor Deployment.
+// watch, get on the anchor Deployment, and get, list and watch on
+// networkpolicies when it watches them.
 package kube
 
 import (
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -22,6 +24,7 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	listerv1 "k8s.io/client-go/listers/core/v1"
+	listernetv1 "k8s.io/client-go/listers/networking/v1"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/Comet0322/sandbox-service/internal/config"
@@ -49,6 +52,9 @@ type Client struct {
 	owners    map[string]*metav1.OwnerReference
 	mu        sync.Mutex
 	onChange  func(*corev1.Pod, bool)
+	// The NetworkPolicies of each namespace, when WatchNetworkPolicies.
+	policies       map[string]listernetv1.NetworkPolicyLister
+	policiesSynced map[string]cache.InformerSynced
 }
 
 // New prepares informers on the instance's pods in each namespace. Start
@@ -77,6 +83,37 @@ func New(cs kubernetes.Interface, instance string, namespaces []string, onChange
 		c.factories[ns] = f
 	}
 	return c
+}
+
+// WatchNetworkPolicies adds a watch on every NetworkPolicy of the
+// namespaces (get, list and watch on networkpolicies). Call before Start.
+func (c *Client) WatchNetworkPolicies() {
+	c.policies, c.policiesSynced = map[string]listernetv1.NetworkPolicyLister{}, map[string]cache.InformerSynced{}
+	for ns := range c.listers {
+		f := informers.NewSharedInformerFactoryWithOptions(c.cs, 5*time.Minute, informers.WithNamespace(ns))
+		inf := f.Networking().V1().NetworkPolicies()
+		c.policies[ns] = inf.Lister()
+		c.policiesSynced[ns] = inf.Informer().HasSynced
+		c.factories[ns+"/networkpolicies"] = f
+	}
+}
+
+// Watching reports whether the pods of ns are watched: a namespace whose
+// pods could not be listed at Start gets no pods.
+func (c *Client) Watching(ns string) bool {
+	synced := c.synced[ns]
+	return synced != nil && synced()
+}
+
+// NetworkPolicies returns ns's NetworkPolicies from the watch; ok is false
+// until the watch has listed them (no rights, or no watch).
+func (c *Client) NetworkPolicies(ns string) (policies []*networkingv1.NetworkPolicy, ok bool) {
+	l := c.policies[ns]
+	if l == nil || !c.policiesSynced[ns]() {
+		return nil, false
+	}
+	ps, err := l.NetworkPolicies(ns).List(labels.Everything())
+	return ps, err == nil
 }
 
 func (c *Client) notify(o any, deleted bool) {
@@ -218,6 +255,18 @@ type PodSpec struct {
 	RestoreURL string
 }
 
+// PodLabels are the labels of every pod of the runtime: its template's and
+// the service's.
+func PodLabels(instance string, rt *config.Runtime) map[string]string {
+	out := map[string]string{}
+	for k, v := range rt.Pod.Labels {
+		out[k] = v
+	}
+	out[ManagedBy], out[InstanceLabel], out[RuntimeLabel] = ManagedByValue, instance, rt.Name
+	out[HashLabel], out[RoleLabel] = rt.Hash, "sandbox"
+	return out
+}
+
 // Render builds a pod of the runtime: the operator's template, plus the
 // service's labels, owner, execd container, restore init container and
 // credential.
@@ -229,11 +278,9 @@ func (c *Client) Render(cfg *config.Config, rt *config.Runtime, keys *secret.Key
 	if pd.Labels == nil {
 		pd.Labels = map[string]string{}
 	}
-	pd.Labels[ManagedBy] = ManagedByValue
-	pd.Labels[InstanceLabel] = cfg.Instance
-	pd.Labels[RuntimeLabel] = rt.Name
-	pd.Labels[HashLabel] = rt.Hash
-	pd.Labels[RoleLabel] = "sandbox"
+	for k, v := range PodLabels(cfg.Instance, rt) {
+		pd.Labels[k] = v
+	}
 	c.mu.Lock()
 	if o := c.owners[ps.Namespace]; o != nil {
 		pd.OwnerReferences = []metav1.OwnerReference{*o}

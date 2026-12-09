@@ -32,11 +32,16 @@ spec:
 `
 
 // engine is the engine as the API sees it: live says whether a pod is
-// live, the only holder of its address.
-type engine struct{ live bool }
+// live, the only holder of its address; unhealthy why a runtime is.
+type engine struct {
+	live      bool
+	unhealthy map[string]string
+}
 
 func (engine) Nudge()                        {}
 func (e engine) PodLive(_, _, _ string) bool { return e.live }
+
+func (e engine) RuntimeUnhealthy(rt *config.Runtime) string { return e.unhealthy[rt.Name] }
 
 // testStore opens the database named by SANDBOX_TEST_DATABASE_URL, or skips:
 // a create that passes validation is recorded in Postgres.
@@ -158,5 +163,15 @@ func TestOtherEntrypoint(t *testing.T) {
 		if got := otherEntrypoint(c.asked, rt); got != c.want {
 			t.Errorf("otherEntrypoint(%q, %q) = %v, want %v", c.asked, rt, got, c.want)
 		}
+	}
+}
+
+// TestCreateOnUnhealthyRuntime: a runtime the engine calls unhealthy
+// refuses creates with 503 naming why, before anything is recorded.
+func TestCreateOnUnhealthyRuntime(t *testing.T) {
+	h, _ := newServerWith(t, nil, "", engine{unhealthy: map[string]string{"r1": "NetworkPolicy a/open: egress rule 1 reaches more"}})
+	code, out := do(t, h, "POST", "/v1/sandboxes", map[string]any{})
+	if code != http.StatusServiceUnavailable || !strings.Contains(string(out), "r1") || !strings.Contains(string(out), "a/open") {
+		t.Fatalf("HTTP %d %s, want 503 naming the runtime and the policy", code, out)
 	}
 }

@@ -2,8 +2,10 @@
 # deploy/namespace/render.sh (oma=...): the OMA control plane (the in-sandbox
 # runner calls its API and the inference proxy there) and the git gateway.
 # Never the model (LLM) gateway: OMA calls it on the sandbox's behalf and is
-# the only identity the gateway may accept. PLACEHOLDER namespaces, labels
-# and ports.
+# the only identity the gateway may accept. The same file is the runtime's
+# infra_egress in config.yaml, and every host here belongs in its no_proxy.
+# Infra only: the internet goes through the egress proxy. PLACEHOLDER
+# namespaces, labels and ports.
 - to:
     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: oma}}
       podSelector: {matchLabels: {app.kubernetes.io/name: oma-main-node}}

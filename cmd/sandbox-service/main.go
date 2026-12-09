@@ -137,6 +137,9 @@ func run(cfgPath, role, apiAddr, gwAddr, adminAddr string, log *slog.Logger) err
 				eng.Nudge()
 			}
 		})
+		if cfg.NetworkPolicy != nil {
+			kc.WatchNetworkPolicies()
+		}
 		eng = engine.New(cfg, rts, st, kc, keys, obj, m, log)
 		for _, ns := range kc.Start(ctx, 10*time.Second) {
 			eng.Unhealthy(ns, "the service cannot list pods in "+ns+": check its RoleBinding there")
@@ -145,6 +148,10 @@ func run(cfgPath, role, apiAddr, gwAddr, adminAddr string, log *slog.Logger) err
 		go eng.Run(ctx)
 		srv := api.New(cfg, rts, st, keys, obj, eng, log)
 		servers = append(servers, &http.Server{Addr: apiAddr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second})
+		admin.HandleFunc("GET /v1/admin/health", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"namespaces": eng.Health(), "runtimes": eng.RuntimesHealth()})
+		})
 		admin.HandleFunc("GET /v1/admin/inventory", func(w http.ResponseWriter, r *http.Request) {
 			pods, err := st.Pods(r.Context())
 			if err != nil {
@@ -153,7 +160,7 @@ func run(cfgPath, role, apiAddr, gwAddr, adminAddr string, log *slog.Logger) err
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"runtimes": rts.Status(), "upgradeGuard": eng.UpgradeGuard(),
-				"namespaces": eng.Health(), "pods": pods})
+				"namespaces": eng.Health(), "runtimeHealth": eng.RuntimesHealth(), "pods": pods})
 		})
 	}
 	if gw {

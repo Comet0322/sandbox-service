@@ -11,12 +11,13 @@ namespace-level permissions. Every file named here is in `deploy/`.
 | One or more namespaces for sandbox pods | You (or an administrator) apply one bundle per namespace: Role, RoleBinding, an anchor Deployment, NetworkPolicies |
 | Postgres | A database the service may create tables in; it migrates itself at start |
 | An S3-compatible bucket | MinIO or any S3 API; keys that may read, write and delete objects in it (and create it, if it does not exist) |
-| A registry | For two images: the service and execd |
+| A registry | For three images: the service, execd and the egress proxy |
 | Istio, or another way to check callers | For the sandboxes themselves NetworkPolicy is enough; with Istio, see [Istio](#istio). The model gateway must accept only OMA's identity: see [Required: OMA sandboxes never reach the model gateway](#required-oma-sandboxes-never-reach-the-model-gateway) |
 
 The service never needs cluster-scoped objects, CRDs or RuntimeClasses. In
 each sandbox namespace its ServiceAccount may only `create`, `delete`, `get`,
-`list` and `watch` pods, and `get` the anchor Deployment. Every pod it creates
+`list` and `watch` pods, `get` the anchor Deployment, and `get`, `list` and
+`watch` NetworkPolicies (read only, for the [egress check](#egress)). Every pod it creates
 passes Pod Security `restricted` if the template does.
 
 ## 1. Build the images
@@ -87,17 +88,21 @@ token and no permissions. They must exist before the service can create
 those pods.
 
 The bundle allows sandbox pods to receive traffic only from the service's
-pods, and to reach only DNS and the object store. Each `runtime=file` pair
-of `RUNTIME_EGRESS` adds a NetworkPolicy that gives that runtime's pods, and
-only those (selected by their `sandbox-service/runtime` label), the egress
-rules in the file: for Multica pods the sandbox manager, the git MCP and the
-model gateway; for OMA pods the OMA control plane and the git gateway.
+pods, and to reach only DNS, the object store and the egress proxy (its pods
+in the service namespace, the second argument, on `PROXY_PORT`, default
+3128). Each `runtime=file` pair of `RUNTIME_EGRESS` adds a NetworkPolicy that
+gives that runtime's pods, and only those (selected by their
+`sandbox-service/runtime` label), the egress rules in the file: its infra,
+for Multica pods the sandbox manager, the git MCP and the model gateway; for
+OMA pods the OMA control plane and the git gateway. The same file is the
+runtime's `infra_egress` in `config.yaml`, so the service checks against
+what was rendered. No file opens the internet: that goes through the proxy.
 `INSTANCE` (the config's `instance`) narrows those policies to this
 deployment's pods; set it whenever another deployment shares the namespace.
-`EXTRA_EGRESS_FILE` still exists for egress every sandbox pod in the
-namespace may have; never put the model gateway in it. Use
+`EXTRA_EGRESS_FILE` is gone (render.sh refuses it): egress for every pod in
+a namespace is what the [egress check](#egress) refuses. Use
 `OBJECT_STORE_NAMESPACE` instead of the CIDR when the object store runs in
-the cluster.
+the cluster. The Role also reads NetworkPolicies (`get`, `list`, `watch`).
 
 ### Required: OMA sandboxes never reach the model gateway
 
@@ -112,10 +117,11 @@ it likes. Both of these are required, not optional:
    egress file. Mark every runtime whose pods call the gateway with
    `model_egress: true` in `config.yaml`. The service refuses to start when a
    namespace holds runtimes with `model_egress` and without it, which keeps
-   OMA out of the namespaces the Multica runtimes are rendered for. It
-   cannot see the rendered NetworkPolicies: a namespace rendered with the
-   gateway for a runtime not marked `model_egress`, or OMA's namespace
-   rendered with the wrong file, is not caught. Check the rendered bundle
+   OMA out of the namespaces the Multica runtimes are rendered for. With
+   `network_policy` set, a policy that gives OMA's pods more than
+   `egress-oma.yaml` (its `infra_egress`) makes `oma` unhealthy. It cannot
+   tell a wrong `infra_egress`: OMA's namespace rendered with the gateway in
+   both the file and the config is not caught. Check the rendered bundle
    (`kubectl get networkpolicy -n <oma namespace> -o yaml`) when you change it.
 2. **The model gateway accepts only OMA's identity** for requests that carry
    the task id header: an Istio `AuthorizationPolicy` on the gateway that
@@ -360,6 +366,8 @@ CHANGELOG). Where it differs:
 | `paused_ttl` | A sandbox paused this long ends, snapshot and all. |
 | `snapshot` | What a pause or snapshot keeps: `include` and `exclude` are paths relative to the `volume` (an emptyDir mounted in the workload container); `.` means every top-level entry; `**/x` excludes `x` at any depth. `max_size` bounds the archive; `retain` is how long a client snapshot lives. |
 | `idle_policy` | Default auto-pause for creates that send none. |
+| `no_proxy` | Hosts this runtime's workload reaches directly, added to `egress_proxy.no_proxy`: every host of its `infra_egress`. |
+| `infra_egress` | A file of NetworkPolicy egress rules: the runtime's infra, reached directly. The same file render.sh's `RUNTIME_EGRESS` gives the runtime. See [Egress](#egress). |
 
 A change to what goes into the pod (the template, `execd`, `start`, the
 workload container, the credential, the snapshot volume or `max_size`)
@@ -406,6 +414,53 @@ Rules:
   control first on a new install (`kubectl apply` starts both; control
   stores the set within seconds).
 
+## Egress
+
+A sandbox reaches the internet only through the egress proxy
+(`deploy/service/egress-proxy.yaml`), and only the domains its create's
+`networkPolicy` names. The parts:
+
+- **The proxy.** `egress_proxy.url` in `config.yaml`. Every workload gets
+  `HTTP_PROXY`, `HTTPS_PROXY` (and lower case) with a token of its own pod.
+  The proxy resolves the token with the service, allows the sandbox's
+  domains and refuses private and cluster addresses.
+- **NO_PROXY: infra stays direct.** `egress_proxy.no_proxy` and each
+  runtime's `no_proxy` list what the workload reaches without the proxy:
+  the cluster's names and ranges, the object store, and every host of the
+  runtime's `infra_egress` (the manager, the OMA control plane, the git
+  gateway, the model gateway). The callers' tokens (a Multica task's token,
+  the manager's `SANDBOX_POD_TOKEN`, OMA's) go only to those hosts, so they
+  never pass the proxy. A host missing from `no_proxy` goes to the proxy
+  and is refused (403), never leaked.
+- **NetworkPolicies.** render.sh lets every sandbox pod reach DNS, the
+  object store and the proxy, plus its runtime's `infra_egress`. A direct
+  connection anywhere else fails. Tools that ignore `HTTPS_PROXY` fail
+  closed.
+- **The check.** With `network_policy` in `config.yaml` (it repeats
+  render.sh's inputs: `service_namespace`, `object_store_namespace` or
+  `object_store_cidr`, `object_store_port`; it needs `egress_proxy`), control
+  watches every NetworkPolicy in its namespaces. NetworkPolicies add up per
+  pod, so one policy is enough to widen a pod's egress. A runtime is
+  **unhealthy** when any policy that selects its pods (its `podSelector`,
+  `matchLabels` and `matchExpressions`, against the pods' labels, instance
+  included; and `policyTypes` with Egress) has an egress rule that is not
+  within one allowed rule: DNS (kube-dns, port 53), the object store, the
+  proxy, or the runtime's `infra_egress`. A shape it cannot read (a named
+  port, an unknown operator, a selector it cannot prove narrower) counts as
+  wider. A runtime is also unhealthy while the NetworkPolicies of one of its
+  namespaces cannot be listed (the Role lacks the rule).
+- **What unhealthy does.** A create, or a resume, of that runtime gets 503
+  `RUNTIME_UNHEALTHY` naming the runtime and `namespace/policy`. Running
+  sandboxes are left alone. `GET :9090/v1/admin/health` (and the
+  inventory's `runtimeHealth`) lists each runtime with the reason. It reads
+  the watch on every request, so the runtime is healthy again within the
+  watch delay (about a second) of the policy being deleted or fixed.
+
+**DNS is open.** Every pod queries cluster DNS, which forwards to the
+internet: a sandbox can leak data in DNS queries for a domain whose
+nameserver someone watches. It is not closed here; restrict DNS forwarding
+(a CoreDNS policy, an egress DNS filter) if that matters to you.
+
 ## Istio
 
 Sandbox pods need no mesh. If the namespace injects sidecars, either label
@@ -430,7 +485,9 @@ From `GET :9090/metrics` on the control pods:
 
 - Logs are JSON on stderr; lines with `"audit":true` record every pod
   created or deleted and every state change.
-- `GET :9090/v1/admin/inventory` lists the namespaces' health and every pod.
+- `GET :9090/v1/admin/inventory` lists the namespaces' health, the
+  runtimes' health (`runtimeHealth`) and every pod; `GET
+  :9090/v1/admin/health` the health alone.
 - Postgres holds everything; back it up like any other service database.
   Losing it loses the sandboxes' records (pods without a record are deleted
   after two minutes) and the snapshot index.

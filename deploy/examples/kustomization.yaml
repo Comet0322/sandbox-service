@@ -10,4 +10,4 @@ images:
   - {name: egress-proxy, newName: registry.example.internal/egress-proxy, newTag: v1} # PLACEHOLDER
 configMapGenerator:
   - name: sandbox-service-config
-    files: [config.yaml, multica-pod.yaml, oma-pod.yaml]
+    files: [config.yaml, multica-pod.yaml, oma-pod.yaml, egress-multica.yaml, egress-oma.yaml]

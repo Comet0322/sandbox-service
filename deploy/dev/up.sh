@@ -79,18 +79,15 @@ LLM
 # and the model gateway's stand-in; oma pods reach OMA (8792) and never the
 # model gateway, though both runtimes share sbx-b.
 gw=$(docker network inspect kind -f '{{range .IPAM.Config}}{{if .Gateway}}{{.Gateway}} {{end}}{{end}}' | tr ' ' '\n' | grep -m1 '\.')
-printf -- '- to: [{ipBlock: {cidr: %s/32}}]\n  ports: [{port: 8796, protocol: TCP}]\n- to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: sandbox-dev-llm}}}]\n  ports: [{port: 8080, protocol: TCP}]\n' "$gw" >"$state/egress-multica.yaml"
-printf -- '- to: [{ipBlock: {cidr: %s/32}}]\n  ports: [{port: 8792, protocol: TCP}]\n' "$gw" >"$state/egress-oma.yaml"
-# Every sandbox pod reaches the egress proxy. Until the NetworkPolicies
-# close direct egress (PR1d), generic pods also reach the internet directly
-# on 80 and 443: the baseline the proxy's added latency is measured against.
-printf -- '- to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: %s}}, podSelector: {matchLabels: {app.kubernetes.io/component: egress-proxy}}}]\n  ports: [{port: 3128, protocol: TCP}]\n' "$svc" >"$state/egress-proxy.yaml"
-printf -- '- to: [{ipBlock: {cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]}}]\n  ports: [{port: 80, protocol: TCP}, {port: 443, protocol: TCP}]\n' >"$state/egress-generic.yaml"
+# Each runtime's infra, one file for render.sh (RUNTIME_EGRESS) and the
+# service (infra_egress, in the ConfigMap). Every sandbox pod also reaches
+# DNS, MinIO and the egress proxy; the internet only through the proxy.
+printf -- '- to: [{ipBlock: {cidr: %s/32}}]\n  ports: [{port: 8796, protocol: TCP}]\n- to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: sandbox-dev-llm}}}]\n  ports: [{port: 8080, protocol: TCP}]\n' "$gw" >"$here/egress-multica.yaml"
+printf -- '- to: [{ipBlock: {cidr: %s/32}}]\n  ports: [{port: 8792, protocol: TCP}]\n' "$gw" >"$here/egress-oma.yaml"
 for ns in sbx-a sbx-b; do
 	# The oma runtime's pods (sbx-b) run under their own service account.
 	SANDBOX_SERVICE_ACCOUNTS=$([ "$ns" = sbx-b ] && echo oma-sandbox || true) \
-	RUNTIME_EGRESS="multica=$state/egress-multica.yaml oma=$state/egress-oma.yaml generic=$state/egress-generic.yaml" INSTANCE=dev \
-	EXTRA_EGRESS_FILE=$state/egress-proxy.yaml \
+	RUNTIME_EGRESS="multica=$here/egress-multica.yaml oma=$here/egress-oma.yaml" INSTANCE=dev \
 	OBJECT_STORE_NAMESPACE=$svc "$root/deploy/namespace/render.sh" "$ns" "$svc" | kubectl apply -f - >/dev/null
 done
 sed "s|MANAGER_HOST|$gw|" "$here/multica-pod.yaml.in" >"$here/multica-pod.yaml"

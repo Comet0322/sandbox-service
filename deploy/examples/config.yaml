@@ -31,6 +31,24 @@ execd:
   image: registry.example.internal/sandbox-execd:v0.3.0 # PLACEHOLDER: built from Dockerfile.execd
   image_pull_policy: IfNotPresent
 
+# The egress proxy (deploy/service/egress-proxy.yaml): every workload's
+# HTTP(S)_PROXY, its only way to the internet. Infra is reached directly and
+# must be in no_proxy, so the callers' tokens (a task's, a pod's) never pass
+# the proxy: the cluster's names and ranges, the object store, and each
+# runtime's no_proxy below.
+egress_proxy:
+  url: http://egress-proxy.sandbox-system.svc:3128 # PLACEHOLDER namespace
+  no_proxy: [localhost, 127.0.0.1, "::1", .svc, .cluster.local, 10.96.0.0/12, minio.example.internal] # PLACEHOLDER ranges, object store
+
+# What deploy/namespace/render.sh was given for the namespaces below. The
+# service watches their NetworkPolicies: a runtime whose pods one lets reach
+# more than DNS, the object store, the proxy and the runtime's infra_egress
+# refuses creates (503) until the policy is gone.
+network_policy:
+  service_namespace: sandbox-system   # PLACEHOLDER: render.sh's SERVICE_NS
+  object_store_cidr: 10.20.0.15/32    # PLACEHOLDER: OBJECT_STORE_CIDR (or object_store_namespace)
+  object_store_port: 9000
+
 # Placement order: fill the first, then the next. Each needs the bundle from
 # deploy/namespace/render.sh.
 namespaces:
@@ -63,6 +81,8 @@ runtimes:
     # Its pods call the model gateway themselves (RUNTIME_EGRESS in the
     # namespace bundle, deploy/examples/egress-multica.yaml).
     model_egress: true
+    infra_egress: egress-multica.yaml
+    no_proxy: [.multica.svc.cluster.local, .ai-gateways.svc.cluster.local] # PLACEHOLDER: egress-multica.yaml's hosts
     warm: 2
     max: 60
     start_timeout: 3m
@@ -84,6 +104,8 @@ runtimes:
     # Its pods call the model gateway themselves (RUNTIME_EGRESS in the
     # namespace bundle, deploy/examples/egress-multica.yaml).
     model_egress: true
+    infra_egress: egress-multica.yaml
+    no_proxy: [.multica.svc.cluster.local, .ai-gateways.svc.cluster.local] # PLACEHOLDER
     warm: 1
     max: 40
     start_timeout: 3m
@@ -103,6 +125,8 @@ runtimes:
     template: oma-pod.yaml
     execd: workload
     # No model_egress: its namespace bundle gives it egress-oma.yaml only.
+    infra_egress: egress-oma.yaml
+    no_proxy: [.oma.svc.cluster.local, .git-gateway.svc.cluster.local] # PLACEHOLDER
     namespaces: [team-b-oma-sandboxes]
     warm: 2
     max: 40

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"sigs.k8s.io/yaml"
 )
@@ -83,9 +84,15 @@ type Config struct {
 	// EgressProxy, when set, is the forward proxy every sandbox's workload
 	// is pointed at (HTTP_PROXY and friends). It is part of the runtime
 	// set: a change replaces the warm pods.
-	EgressProxy *EgressProxy       `json:"egress_proxy"`
-	Namespaces  []*Namespace       `json:"namespaces"`
-	Clients     map[string]*Client `json:"clients"`
+	EgressProxy *EgressProxy `json:"egress_proxy"`
+	// NetworkPolicy, when set, makes control check the NetworkPolicies in
+	// its namespaces: a runtime whose pods one lets reach more than DNS,
+	// the object store, the egress proxy and its infra_egress is unhealthy.
+	// It repeats what deploy/namespace/render.sh was given. Needs
+	// egress_proxy.
+	NetworkPolicy *NetworkPolicy     `json:"network_policy"`
+	Namespaces    []*Namespace       `json:"namespaces"`
+	Clients       map[string]*Client `json:"clients"`
 	// RuntimesVersion numbers this file's runtimes and execd. They are not
 	// what runs: control stores them in Postgres when the number is higher
 	// than the stored one, and every replica runs on the newest stored set
@@ -146,6 +153,21 @@ func (p *EgressProxy) check() error {
 		return errors.New("egress_proxy.url: http://host:port, without credentials or path")
 	}
 	return checkNoProxy("egress_proxy.no_proxy", p.NoProxy)
+}
+
+// NetworkPolicy is render.sh's view of the network: every sandbox pod
+// reaches DNS (kube-dns, port 53), the object store and the egress proxy.
+type NetworkPolicy struct {
+	// ServiceNamespace is render.sh's second argument: the egress proxy's
+	// pods run there.
+	ServiceNamespace string `json:"service_namespace"`
+	// ObjectStoreNamespace, or ObjectStoreCIDR, and ObjectStorePort (default
+	// 9000): render.sh's OBJECT_STORE_* variables.
+	ObjectStoreNamespace string `json:"object_store_namespace"`
+	ObjectStoreCIDR      string `json:"object_store_cidr"`
+	ObjectStorePort      int    `json:"object_store_port"`
+	// ProxyPort is the port of egress_proxy.url.
+	ProxyPort int `json:"-"`
 }
 
 func checkNoProxy(what string, xs []string) error {
@@ -226,8 +248,8 @@ type Runtime struct {
 	IdlePolicy          *IdlePolicy `json:"idle_policy"`
 	// ModelEgress declares that this runtime's pods reach the model (LLM)
 	// gateway (their namespace bundle's RUNTIME_EGRESS gives it to them).
-	// The service cannot see NetworkPolicies, so it enforces the one thing
-	// it can: a runtime without model egress never shares a namespace with
+	// The service cannot tell which infra is the model gateway, so it enforces
+	// what it can: a runtime without model egress never shares a namespace with
 	// one that has it. A sandbox whose task id header would otherwise be
 	// trusted (OMA's) then cannot reach the gateway through a namespace-wide
 	// rule or a mistake in one.
@@ -238,6 +260,11 @@ type Runtime struct {
 	// NoProxy adds hosts this runtime's workload reaches without the egress
 	// proxy (its callers' control planes), to egress_proxy.no_proxy.
 	NoProxy []string `json:"no_proxy"`
+	// InfraEgress names a file of NetworkPolicy egress rules: what this
+	// runtime's pods reach directly besides DNS, the object store and the
+	// proxy. It is the file render.sh's RUNTIME_EGRESS gives the runtime;
+	// network_policy checks the namespaces' policies against it.
+	InfraEgress string `json:"infra_egress"`
 
 	Name string      `json:"-"`
 	Pod  *corev1.Pod `json:"-"`
@@ -260,6 +287,8 @@ type Runtime struct {
 	ExecdSpec    Execd  `json:"-"`
 	// Proxy is the set's egress proxy (nil: none), as ExecdSpec its execd.
 	Proxy *EgressProxy `json:"-"`
+	// Infra is InfraEgress's rules.
+	Infra []networkingv1.NetworkPolicyEgressRule `json:"-"`
 }
 
 // CreatesPerMinute is MaxCreatesPerMinute or its default.
@@ -505,6 +534,22 @@ func (c *Config) load() error {
 			return err
 		}
 	}
+	if np := c.NetworkPolicy; np != nil {
+		if c.EgressProxy == nil {
+			return errors.New("network_policy needs egress_proxy")
+		}
+		u, _ := url.Parse(c.EgressProxy.URL)
+		np.ProxyPort, _ = strconv.Atoi(u.Port())
+		if np.ServiceNamespace == "" {
+			return errors.New("network_policy.service_namespace is required")
+		}
+		if (np.ObjectStoreNamespace == "") == (np.ObjectStoreCIDR == "") {
+			return errors.New("network_policy: one of object_store_namespace and object_store_cidr")
+		}
+		if np.ObjectStorePort == 0 {
+			np.ObjectStorePort = 9000
+		}
+	}
 	dbURL, err := readSecret(c.path(c.Database.URLFile), "database.url_file")
 	if err != nil {
 		return err
@@ -555,6 +600,15 @@ func (c *Config) load() error {
 		raw, err := os.ReadFile(c.path(r.Template))
 		if err != nil {
 			return fmt.Errorf("runtime %s: template: %w", name, err)
+		}
+		if r.InfraEgress != "" {
+			b, err := os.ReadFile(c.path(r.InfraEgress))
+			if err != nil {
+				return fmt.Errorf("runtime %s: infra_egress: %w", name, err)
+			}
+			if err := yaml.UnmarshalStrict(b, &r.Infra); err != nil {
+				return fmt.Errorf("runtime %s: infra_egress %s: %w", name, r.InfraEgress, err)
+			}
 		}
 		if err := buildRuntime(r, raw, c.Execd, c.EgressProxy, ns); err != nil {
 			return fmt.Errorf("runtime %s: %w", name, err)

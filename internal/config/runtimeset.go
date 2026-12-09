@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 
+	networkingv1 "k8s.io/api/networking/v1"
 	"sigs.k8s.io/yaml"
 )
 
@@ -69,14 +70,15 @@ type document struct {
 // replicas cannot read this one's files).
 type storedRuntime struct {
 	*Runtime
-	TemplateYAML string `json:"template_yaml"`
+	TemplateYAML string                                 `json:"template_yaml"`
+	Infra        []networkingv1.NetworkPolicyEgressRule `json:"infra_egress_rules,omitempty"`
 }
 
 // Document encodes the set for Postgres.
 func (s *RuntimeSet) Document() ([]byte, error) {
 	d := document{Format: s.Format, Version: s.Version, Digest: s.Digest, Execd: s.Execd, Proxy: s.Proxy, Runtimes: map[string]json.RawMessage{}}
 	for name, r := range s.Runtimes {
-		b, err := json.Marshal(storedRuntime{Runtime: r, TemplateYAML: string(r.TemplateYAML)})
+		b, err := json.Marshal(storedRuntime{Runtime: r, TemplateYAML: string(r.TemplateYAML), Infra: r.Infra})
 		if err != nil {
 			return nil, err
 		}
@@ -117,7 +119,7 @@ func ParseRuntimeSet(doc []byte, namespaces []*Namespace) (*RuntimeSet, error) {
 			return nil, fmt.Errorf("runtime set %d: runtime %s: %w", d.Version, name, err)
 		}
 		r := sr.Runtime
-		r.Name = name
+		r.Name, r.Infra = name, sr.Infra
 		if err := buildRuntime(r, []byte(sr.TemplateYAML), s.Execd, s.Proxy, ns); err != nil {
 			return nil, fmt.Errorf("runtime set %d: runtime %s: %w", d.Version, name, err)
 		}
@@ -131,7 +133,8 @@ func ParseRuntimeSet(doc []byte, namespaces []*Namespace) (*RuntimeSet, error) {
 
 // sourceDigest fingerprints what the operator wrote for the runtime set:
 // the YAML's execd, egress_proxy and runtimes sections and every template,
-// as written (egress_proxy only when present, so older digests stand).
+// as written, and every infra_egress file's rules (egress_proxy and
+// infra_egress only when present, so older digests stand).
 // It does not depend on this build (a newer one that serialises the set
 // differently gets the same digest), so "same version, other content" is
 // caught across versions of the service.
@@ -152,10 +155,18 @@ func sourceDigest(file []byte, runtimes map[string]*Runtime) (string, error) {
 		return "", err
 	}
 	templates := map[string]string{}
+	infra := map[string]any{}
 	for name, r := range runtimes {
 		templates[name] = string(r.TemplateYAML)
+		if len(r.Infra) > 0 {
+			infra[name] = r.Infra
+		}
 	}
 	src := map[string]any{"execd": execd, "runtimes": rts, "templates": templates}
+	// Only when some runtime has infra egress, so older digests stand.
+	if len(infra) > 0 {
+		src["infra_egress"] = infra
+	}
 	if p, ok := all["egress_proxy"]; ok {
 		var proxy any
 		if err := json.Unmarshal(p, &proxy); err != nil {

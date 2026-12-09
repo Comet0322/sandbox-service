@@ -44,6 +44,9 @@ type Engine interface {
 	// PodLive reports whether the watch shows pod name as the only live pod
 	// of the service in ns with this IP.
 	PodLive(ns, name, ip string) bool
+	// RuntimeUnhealthy says why the runtime takes no new pods for
+	// sandboxes, "" when it does.
+	RuntimeUnhealthy(rt *config.Runtime) string
 }
 
 type Server struct {
@@ -384,6 +387,9 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 		bad(err.Error())
 		return
 	}
+	if !s.healthy(w, rt) {
+		return
+	}
 	now := s.now()
 	sb := &store.Sandbox{ID: "sbx" + secret.RandomID(12), Client: client, Runtime: rt.Name, State: store.Pending,
 		Metadata: req.Metadata, EgressDomains: egress, CreatedAt: now, TransitionAt: now, LastActivityAt: now}
@@ -480,6 +486,16 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 	s.log.Info("sandbox requested", "audit", true, "sandbox", sb.ID, "client", client, "runtime", rt.Name, "restore", sb.RestoreSnapshot)
 	s.eng.Nudge()
 	writeJSON(w, http.StatusAccepted, s.sandboxJSON(got, true))
+}
+
+// healthy refuses with 503 a new sandbox pod of an unhealthy runtime.
+func (s *Server) healthy(w http.ResponseWriter, rt *config.Runtime) bool {
+	why := s.eng.RuntimeUnhealthy(rt)
+	if why == "" {
+		return true
+	}
+	writeErr(w, http.StatusServiceUnavailable, "RUNTIME_UNHEALTHY", "runtime "+rt.Name+" is unhealthy: "+why)
+	return false
 }
 
 // ---- resolve ------------------------------------------------------------------
@@ -746,6 +762,9 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request, client string, _
 	switch sb.State {
 	case store.Resuming, store.Running:
 	case store.Paused:
+		if rt := s.rts.Get(sb.Runtime); rt != nil && !s.healthy(w, rt) {
+			return
+		}
 		if err := Resume(r.Context(), s.st, sb.ID, client); err != nil {
 			s.internal(w, "resume", err)
 			return

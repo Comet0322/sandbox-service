@@ -7,8 +7,14 @@ import (
 	"strings"
 	"testing"
 
+	"slices"
+
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
+
+	"github.com/Comet0322/sandbox-service/internal/config"
+	"github.com/Comet0322/sandbox-service/internal/netpol"
 )
 
 // render runs render.sh with env and returns its NetworkPolicies by name.
@@ -71,12 +77,12 @@ func TestRuntimeEgress(t *testing.T) {
 	if !ok || len(policies) != 3 {
 		t.Fatalf("policies: %v", keys(policies))
 	}
-	// The base policy selects every sandbox pod and reaches DNS and the
-	// object store only.
+	// The base policy selects every sandbox pod and reaches DNS, the
+	// object store and the egress proxy only.
 	if got := base.Spec.PodSelector.MatchLabels; len(got) != 1 || got["app.kubernetes.io/managed-by"] != "sandbox-service" {
 		t.Fatalf("base selector %v", got)
 	}
-	if got := strings.Join(namespaces(base), ","); got != "minio" {
+	if got := strings.Join(namespaces(base), ","); got != "sandbox-system,minio" {
 		t.Fatalf("base egress namespaces %q", got)
 	}
 	for runtime, want := range map[string]string{"multica-clean": "multica,ai-gateways", "oma": "oma,git-gateway"} {
@@ -119,6 +125,8 @@ func TestRuntimeEgressRefuses(t *testing.T) {
 		"glob":         {"RUNTIME_EGRESS=*=" + rules, "is not a DNS-1123 label"},
 		"twice":        {"RUNTIME_EGRESS=oma=" + rules + " oma=" + rules, "named twice"},
 		"bad instance": {"INSTANCE=Prod", "instance 'Prod' is not a DNS-1123 label"},
+		"extra egress": {"EXTRA_EGRESS_FILE=" + rules, "EXTRA_EGRESS_FILE is gone"},
+		"bad port":     {"PROXY_PORT=x", "is not a port"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := render(t, c.env); err == nil || !strings.Contains(err.Error(), c.want) {
@@ -135,7 +143,7 @@ func TestRuntimeEgressInstance(t *testing.T) {
 	if err := os.WriteFile(rules, []byte("- to: [{ipBlock: {cidr: 10.0.0.1/32}}]"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	policies, err := render(t, "INSTANCE=prod", "RUNTIME_EGRESS=oma="+rules+" agent="+rules, "EXTRA_EGRESS_FILE="+rules)
+	policies, err := render(t, "INSTANCE=prod", "RUNTIME_EGRESS=oma="+rules+" agent="+rules)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +157,7 @@ func TestRuntimeEgressInstance(t *testing.T) {
 			t.Fatalf("%s egress %+v", rt, p.Spec.Egress)
 		}
 	}
-	// The namespace-wide policy keeps its own selector and gets the extra rule.
+	// The namespace-wide policy keeps its own selector: DNS and the proxy.
 	base := policies["sandbox-service-sandboxes"]
 	if len(base.Spec.PodSelector.MatchLabels) != 1 || len(base.Spec.Egress) != 2 {
 		t.Fatalf("base %+v", base.Spec)
@@ -162,4 +170,51 @@ func keys(m map[string]networkingv1.NetworkPolicy) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// TestRenderedPassesTheCheck: what render.sh makes is exactly what the
+// service's NetworkPolicy check allows, the runtime's file being its
+// infra_egress; the Role reads NetworkPolicies and writes none.
+func TestRenderedPassesTheCheck(t *testing.T) {
+	ex := "../examples/"
+	out, err := exec.Command("sh", "-c", "OBJECT_STORE_NAMESPACE=minio PROXY_PORT=3128 RUNTIME_EGRESS=oma="+ex+"egress-oma.yaml INSTANCE=prod sh render.sh sbx sandbox-system").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var policies []*networkingv1.NetworkPolicy
+	for _, doc := range strings.Split(string(out), "\n---\n") {
+		var head struct {
+			Kind  string
+			Rules []rbacv1.PolicyRule
+		}
+		_ = yaml.Unmarshal([]byte(doc), &head)
+		switch head.Kind {
+		case "NetworkPolicy":
+			var p networkingv1.NetworkPolicy
+			if err := yaml.UnmarshalStrict([]byte(doc), &p); err != nil {
+				t.Fatal(err)
+			}
+			policies = append(policies, &p)
+		case "Role":
+			if !slices.ContainsFunc(head.Rules, func(r rbacv1.PolicyRule) bool {
+				return slices.Equal(r.Resources, []string{"networkpolicies"}) && slices.Equal(r.Verbs, []string{"get", "list", "watch"})
+			}) {
+				t.Fatalf("Role %+v: no read-only networkpolicies rule", head.Rules)
+			}
+		}
+	}
+	var infra []networkingv1.NetworkPolicyEgressRule
+	raw, _ := os.ReadFile(ex + "egress-oma.yaml")
+	if err := yaml.UnmarshalStrict(raw, &infra); err != nil {
+		t.Fatal(err)
+	}
+	np := &config.NetworkPolicy{ServiceNamespace: "sandbox-system", ObjectStoreNamespace: "minio", ObjectStorePort: 9000, ProxyPort: 3128}
+	pod := map[string]string{"app.kubernetes.io/managed-by": "sandbox-service", "sandbox-service/runtime": "oma", "sandbox-service/instance": "prod"}
+	if v := netpol.Violation(policies, pod, append(netpol.Base(np), infra...)); v != "" {
+		t.Fatalf("render.sh's own policies fail the check: %s", v)
+	}
+	// Without the runtime's infra, its own policy is the violation.
+	if v := netpol.Violation(policies, pod, netpol.Base(np)); !strings.Contains(v, "sandbox-service-egress-oma") {
+		t.Fatalf("violation %q", v)
+	}
 }

@@ -4,3 +4,4 @@
 /bin/
 /deploy/dev/.state*/
 /deploy/dev/multica-pod.yaml
+/deploy/dev/egress-*.yaml

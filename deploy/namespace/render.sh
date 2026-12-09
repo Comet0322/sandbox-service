@@ -1,19 +1,22 @@
 #!/usr/bin/env sh
 # Prints the objects one sandbox namespace needs, to pipe into kubectl apply:
 #   - Role and RoleBinding: the service's ServiceAccount may create, delete,
-#     get, list and watch pods there, and read the anchor Deployment;
+#     get, list and watch pods there, read the anchor Deployment, and get,
+#     list and watch NetworkPolicies (read only: config.yaml's
+#     network_policy checks them);
 #   - the anchor Deployment (no replicas) the pods name as their owner;
 #   - NetworkPolicies: sandbox pods accept traffic only from the service's
-#     pods, and reach only DNS and the object store, plus their runtime's
-#     own egress: RUNTIME_EGRESS (space separated runtime=file pairs, each
+#     pods, and reach only DNS, the object store and the egress proxy (its
+#     pods in SERVICE_NS, port PROXY_PORT, default 3128), plus their
+#     runtime's infra: RUNTIME_EGRESS (space separated runtime=file pairs, each
 #     file a YAML list of NetworkPolicy egress rules) gives each named
 #     runtime's pods, and only those (selected by the sandbox-service/runtime
 #     label), a NetworkPolicy of its own. NetworkPolicies add up per pod, so a
 #     runtime gets the base egress plus its own and never another runtime's.
 #     INSTANCE (config.yaml's instance) narrows those policies to that
-#     deployment's pods, for namespaces two deployments share.
-#     EXTRA_EGRESS_FILE, the same kind of list, still applies to every
-#     sandbox pod in the namespace: never put the model (LLM) gateway in it;
+#     deployment's pods, for namespaces two deployments share. A runtime's
+#     file is also its infra_egress in config.yaml. The internet is reached
+#     through the proxy only: no file gives it;
 #   - the ServiceAccounts named in SANDBOX_SERVICE_ACCOUNTS (space separated),
 #     for runtimes whose pods carry their own identity in a mesh (a template's
 #     serviceAccountName). They hold no token and no permissions.
@@ -26,6 +29,12 @@ set -eu
 ns=${1:?sandbox namespace}
 svc=${2:?service namespace}
 port=${OBJECT_STORE_PORT:-9000}
+proxy_port=${PROXY_PORT:-3128}
+if [ -n "${EXTRA_EGRESS_FILE:-}" ]; then
+	echo "render.sh: EXTRA_EGRESS_FILE is gone: give each runtime its infra in RUNTIME_EGRESS (and infra_egress)" >&2
+	exit 1
+fi
+case $proxy_port in '' | *[!0-9]*) echo "render.sh: PROXY_PORT '$proxy_port' is not a port" >&2; exit 1 ;; esac
 set -f # service account names, not patterns
 label() { # name what: refuses anything but a DNS-1123 label
 	case $1 in
@@ -59,6 +68,9 @@ rules:
     resources: [deployments]
     resourceNames: [sandbox-pods]
     verbs: [get]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -102,6 +114,10 @@ spec:
         - namespaceSelector: {}
           podSelector: {matchLabels: {k8s-app: kube-dns}}
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $svc}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: sandbox-service, app.kubernetes.io/component: egress-proxy}}
+      ports: [{port: $proxy_port, protocol: TCP}]
 EOF
 if [ -n "${OBJECT_STORE_NAMESPACE:-}" ]; then
 cat <<EOF
@@ -115,9 +131,6 @@ cat <<EOF
         - ipBlock: {cidr: $OBJECT_STORE_CIDR}
       ports: [{port: $port, protocol: TCP}]
 EOF
-fi
-if [ -n "${EXTRA_EGRESS_FILE:-}" ]; then
-	rules "$EXTRA_EGRESS_FILE"
 fi
 for pair in ${RUNTIME_EGRESS:-}; do
 	rt=${pair%%=*}

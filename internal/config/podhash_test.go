@@ -20,7 +20,7 @@ var (
 		"Runtime.Namespaces": true, "Runtime.Warm": true, "Runtime.Max": true, "Runtime.MaxUnavailable": true, "Runtime.MaxCreatesPerMinute": true,
 		"Runtime.StartTimeout": true, "Runtime.WarmMaxAge": true, "Runtime.Ports": true, "Runtime.Expiry": true,
 		"Runtime.PausedTTL": true, "Runtime.IdlePolicy": true, "Runtime.ModelEgress": true,
-		"Runtime.Egress":   true,
+		"Runtime.Egress": true, "Runtime.InfraEgress": true,
 		"Snapshot.Include": true, "Snapshot.Exclude": true, "Snapshot.Retain": true,
 	}
 	// derivedFields are computed at load from the fields above (json:"-").
@@ -32,6 +32,8 @@ var (
 		"Runtime.TemplateYAML": true, "Runtime.ExecdSpec": true,
 		// The set's egress proxy: hashed in podShape.Proxy.
 		"Runtime.Proxy": true,
+		// infra_egress's rules: checked against NetworkPolicies, not in the pod.
+		"Runtime.Infra": true,
 	}
 )
 

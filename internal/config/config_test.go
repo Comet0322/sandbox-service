@@ -147,6 +147,15 @@ func TestExamples(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if r.InfraEgress != "" && !strings.HasSuffix(dir, "dev") { // dev's are made by up.sh
+				b, err := os.ReadFile(c.path(r.InfraEgress))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := yaml.UnmarshalStrict(b, &r.Infra); err != nil || len(r.Infra) == 0 {
+					t.Fatalf("%s: runtime %s: infra_egress: %v", dir, name, err)
+				}
+			}
 			if err := buildRuntime(r, tmpl, c.Execd, nil, ns); err != nil {
 				t.Fatalf("%s: runtime %s: %v", dir, name, err)
 			}
@@ -253,5 +262,58 @@ func TestModelEgress(t *testing.T) {
 				t.Fatalf("err = %v, want it to mention %q", err, c.want)
 			}
 		})
+	}
+}
+
+// TestInfraEgressAndNetworkPolicy: infra_egress's rules are read, stored
+// with the runtime set and fingerprinted; network_policy needs the proxy.
+func TestInfraEgressAndNetworkPolicy(t *testing.T) {
+	path := setup(t, goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    infra_egress: infra.yaml\n")
+	infra := filepath.Join(filepath.Dir(path), "infra.yaml")
+	write := func(rules string) {
+		if err := os.WriteFile(infra, []byte(rules), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("- to: [{ipBlock: {cidr: 10.0.0.1/32}}]\n  ports: [{port: 8080}]\n")
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, _ := c.RuntimeSet().Document()
+	set, err := ParseRuntimeSet(doc, c.Namespaces)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := set.Runtimes["r1"]; len(r.Infra) != 1 || r.Infra[0].To[0].IPBlock.CIDR != "10.0.0.1/32" {
+		t.Fatalf("stored infra %+v", r.Infra)
+	}
+	write("- to: [{ipBlock: {cidr: 10.0.0.2/32}}]\n")
+	if c2, err := Load(path); err != nil || c2.digest == c.digest {
+		t.Fatalf("another infra_egress, same digest (%v)", err)
+	}
+	write("- to: [{ipBlok: {}}]\n")
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "infra_egress") {
+		t.Fatalf("a bad rule: %v", err)
+	}
+	write("[]\n")
+	raw, _ := os.ReadFile(path)
+	np := "network_policy: {service_namespace: svc, object_store_namespace: svc}\n"
+	if err := os.WriteFile(path, []byte(np+string(raw)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "needs egress_proxy") {
+		t.Fatalf("network_policy without a proxy: %v", err)
+	}
+	proxy := "egress_proxy: {url: http://proxy.svc:3128}\n"
+	if err := os.WriteFile(path, []byte(proxy+np+string(raw)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := c.NetworkPolicy; p.ProxyPort != 3128 || p.ObjectStorePort != 9000 {
+		t.Fatalf("network_policy %+v", p)
 	}
 }

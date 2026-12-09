@@ -13,7 +13,7 @@ images:
   - {name: egress-proxy, newName: egress-proxy, newTag: dev}
 configMapGenerator:
   - name: sandbox-service-config
-    files: [config.yaml, generic-pod.yaml, oma-pod.yaml, multica-pod.yaml]
+    files: [config.yaml, generic-pod.yaml, oma-pod.yaml, multica-pod.yaml, egress-multica.yaml, egress-oma.yaml]
 patches:
   - target: {kind: Deployment, name: (sandbox-service|sandbox-gateway|egress-proxy)}
     patch: |-

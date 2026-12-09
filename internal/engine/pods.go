@@ -13,6 +13,7 @@ import (
 
 	"github.com/Comet0322/sandbox-service/internal/config"
 	"github.com/Comet0322/sandbox-service/internal/kube"
+	"github.com/Comet0322/sandbox-service/internal/netpol"
 	"github.com/Comet0322/sandbox-service/internal/secret"
 	"github.com/Comet0322/sandbox-service/internal/store"
 )
@@ -582,4 +583,50 @@ func (e *Engine) UpgradeGuard() store.GuardStatus {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.guard
+}
+
+// RuntimeHealth is one runtime's health for the admin API.
+type RuntimeHealth struct {
+	Runtime string `json:"runtime"`
+	Healthy bool   `json:"healthy"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// RuntimeUnhealthy says why creates of the runtime are refused, "" when
+// they are not: with network_policy, a NetworkPolicy in one of its
+// namespaces lets its pods reach more than allowed, or the policies there
+// cannot be read. A namespace whose pods are not watched is skipped: no
+// pod goes there. It reads the watch on every call, so it clears as soon as
+// the policy is gone or fixed.
+func (e *Engine) RuntimeUnhealthy(rt *config.Runtime) string {
+	np := e.cfg.NetworkPolicy
+	if np == nil {
+		return ""
+	}
+	allowed := append(netpol.Base(np), rt.Infra...)
+	podLabels := kube.PodLabels(e.cfg.Instance, rt)
+	for _, ns := range rt.Namespaces {
+		if !e.kc.Watching(ns) {
+			continue // unhealthy already: no pod goes there
+		}
+		policies, ok := e.kc.NetworkPolicies(ns)
+		if !ok {
+			return "the service cannot list NetworkPolicies in " + ns + ": check its Role there"
+		}
+		if v := netpol.Violation(policies, podLabels, allowed); v != "" {
+			return "NetworkPolicy " + v
+		}
+	}
+	return ""
+}
+
+// RuntimesHealth lists every runtime's health.
+func (e *Engine) RuntimesHealth() []RuntimeHealth {
+	var out []RuntimeHealth
+	set := e.rts.Current()
+	for _, name := range set.Names() {
+		why := e.RuntimeUnhealthy(set.Runtimes[name])
+		out = append(out, RuntimeHealth{Runtime: name, Healthy: why == "", Reason: why})
+	}
+	return out
 }

@@ -1,8 +1,9 @@
 # The Multica runtimes' own egress, for RUNTIME_EGRESS of
 # deploy/namespace/render.sh (multica-clean=... multica-pool=...): the
 # sandbox manager, the git MCP and the model (LLM) gateway. Only pods of the
-# runtimes named get it; everything else stays closed. Never use it as
-# EXTRA_EGRESS_FILE, which opens it to every sandbox pod in the namespace.
+# runtimes named get it; everything else stays closed. The same file is the
+# runtimes' infra_egress in config.yaml, and every host here belongs in
+# their no_proxy. Infra only: the internet goes through the egress proxy.
 # PLACEHOLDER namespaces and ports.
 - to:
     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: multica}}
