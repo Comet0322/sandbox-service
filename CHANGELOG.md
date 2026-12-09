@@ -24,6 +24,14 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+## [v0.5.0] - 2026-12-10
+
+A pause stops the sandbox's processes before its snapshot, so the snapshot
+is a consistent cut; a failed snapshot continues them and keeps the pod, as
+OpenSandbox's KeepFS. execd now defaults to `workload` (**breaking**), and
+`deploy/strict` is the setup to use inside the company. Roll out with
+`Recreate`.
+
 ### Added
 
 - `deploy/strict`: the setup to use inside the company. No egress proxy and
@@ -71,11 +79,31 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
   still gives way, before the stop, and the request is then served).
   Client snapshots are unchanged. No migration.
 
-**Rollout: `Recreate`** (no old and new control replicas at once). An
-old replica does not know the pause marker and could return a stopped
-sandbox to `Running`, and while the stored runtime set has a runtime
-without `execd` the two versions read it as different modes and hashes
-and replace each other's warm pods (ADR 0004).
+### Pins
+
+- `OPENSANDBOX_COMMIT`: `2a87a12db283083b8a07a405c6f8ce3315f504de`
+  (unchanged).
+- Go: `go 1.26.10` (unchanged).
+
+### Deploying
+
+- No migration.
+- Before the rollout, set `execd` on every runtime (`execd: sidecar` keeps
+  the old behaviour; `workload` needs the template's `command`) and raise
+  `runtimes_version`.
+
+### Rollout
+
+- **From v0.4.0 and earlier: `Recreate`** (no old and new control
+  replicas at once). An old replica does not know the pause marker and
+  could return a stopped sandbox to `Running`, and while the stored runtime
+  set has a runtime without `execd` the two versions read it as different
+  modes and hashes and replace each other's warm pods (ADR 0004).
+
+### Compatibility
+
+- OpenSandbox lifecycle spec 0.1.0; Python SDK `opensandbox==1.3.0` and Go
+  SDK v1.3.0 (`test/sdk`), OMA `9b9801d2` (`test/oma`).
 
 ## [v0.4.0] - 2026-12-09
 
@@ -411,7 +439,8 @@ its decisions recorded and execd on the latest security fork.
   call (`test/sdk`).
 - OMA's OpenSandbox adapter at OMA `b51ca89` (`test/oma`).
 
-[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.5.0...HEAD
+[v0.5.0]: https://github.com/Comet0322/sandbox-service/compare/v0.4.0...v0.5.0
 [v0.4.0]: https://github.com/Comet0322/sandbox-service/compare/v0.3.0...v0.4.0
 [v0.3.0]: https://github.com/Comet0322/sandbox-service/compare/v0.2.0...v0.3.0
 [v0.2.0]: https://github.com/Comet0322/sandbox-service/compare/v0.1.0...v0.2.0
