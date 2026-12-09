@@ -286,3 +286,26 @@ func TestSchemaCatchesNumbersInExtensions(t *testing.T) {
 		t.Fatal("a number in extensions passed the schema")
 	}
 }
+
+// TestResolveShape pins /v1/resolve's answer, the service's own endpoint
+// (OpenSandbox has none, so no spec schema): the IP form has no egress, the
+// token form has the domains, an empty policy as [].
+func TestResolveShape(t *testing.T) {
+	s := contractServer(t)
+	sb := &store.Sandbox{ID: "sbx1", Client: "e2e", Runtime: "generic", Namespace: "sbx-a", Pod: "p1", Generation: 2, State: store.Running}
+	byIP := s.resolveJSON(sb)
+	byToken := s.resolveJSON(sb)
+	byToken.Egress = &resolveEgressJSON{Domains: []string{}}
+	for name, tc := range map[string]struct {
+		v    any
+		want string
+	}{
+		"ip":    {byIP, `{"sandboxId":"sbx1","client":"e2e","runtime":"generic","serviceAccount":"","namespace":"sbx-a","pod":"p1","metadata":{},"generation":2,"state":"Running"}`},
+		"token": {byToken, `{"sandboxId":"sbx1","client":"e2e","runtime":"generic","serviceAccount":"","namespace":"sbx-a","pod":"p1","metadata":{},"generation":2,"state":"Running","egress":{"domains":[]}}`},
+	} {
+		b, _ := json.Marshal(tc.v)
+		if string(b) != tc.want {
+			t.Errorf("%s:\n got %s\nwant %s", name, b, tc.want)
+		}
+	}
+}

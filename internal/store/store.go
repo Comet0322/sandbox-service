@@ -308,6 +308,15 @@ func (s *Store) SandboxAt(ctx context.Context, ns, ip string) (*Sandbox, error) 
 	return found[0], nil
 }
 
+// SandboxOnPod finds the Running sandbox bound to the pod, read fresh;
+// ErrNotFound otherwise (a warm pod, a pod of an earlier generation).
+func (s *Store) SandboxOnPod(ctx context.Context, pod string) (*Sandbox, error) {
+	return scanSandbox(s.db.QueryRow(ctx, `SELECT `+sandboxCols+` FROM sandboxes s
+		WHERE s.pod = $1 AND s.state = 'Running'
+		AND EXISTS (SELECT 1 FROM pods p WHERE p.name = s.pod AND p.namespace = s.namespace
+			AND p.sandbox_id = s.id AND p.phase = 'bound' AND p.ip = s.pod_ip)`, pod))
+}
+
 // ListSandboxes pages through a client's sandboxes, newest first.
 func (s *Store) ListSandboxes(ctx context.Context, client string, states []string, meta map[string]string, page, size int) ([]*Sandbox, int, error) {
 	where := []string{"client = $1"}

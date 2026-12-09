@@ -6,6 +6,8 @@ package kube
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -254,6 +256,10 @@ func (c *Client) Render(cfg *config.Config, rt *config.Runtime, keys *secret.Key
 			}
 		}
 	}
+	if rt.Proxy != nil {
+		w := &s.Containers[rt.Workload]
+		w.Env = withProxyEnv(w.Env, rt, keys.Egress(ps.Name))
+	}
 
 	tmpSize := resource.MustParse("64Mi")
 	if rt.Snapshot != nil {
@@ -306,6 +312,27 @@ func (c *Client) Render(cfg *config.Config, rt *config.Runtime, keys *secret.Key
 		})
 	}
 	return pd
+}
+
+// proxyEnvNames are the variables that point a workload at the egress
+// proxy; the template's own values of them are dropped.
+var proxyEnvNames = []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"}
+
+// withProxyEnv points the workload at the runtime's egress proxy with the
+// pod's token, and lists what it reaches directly.
+func withProxyEnv(env []corev1.EnvVar, rt *config.Runtime, token string) []corev1.EnvVar {
+	u, _ := url.Parse(rt.Proxy.URL) // checked at load
+	proxy := (&url.URL{Scheme: "http", User: url.UserPassword("sandbox", token), Host: u.Host}).String()
+	noProxy := strings.Join(slices.Concat(rt.Proxy.NoProxy, rt.NoProxy), ",")
+	env = slices.DeleteFunc(slices.Clone(env), func(e corev1.EnvVar) bool { return slices.Contains(proxyEnvNames, e.Name) })
+	for _, n := range proxyEnvNames {
+		v := proxy
+		if strings.EqualFold(n, "no_proxy") {
+			v = noProxy
+		}
+		env = append(env, corev1.EnvVar{Name: n, Value: v})
+	}
+	return env
 }
 
 // restoreScript unpacks the snapshot into the volume. --no-overwrite-dir

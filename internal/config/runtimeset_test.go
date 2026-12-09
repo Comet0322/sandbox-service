@@ -27,7 +27,7 @@ func TestRuntimeSetRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	set := c.RuntimeSet()
-	if set.Version != 1 || set.Format != RuntimeSetFormat || len(set.Digest) != 64 {
+	if set.Version != 1 || set.Format != 1 || len(set.Digest) != 64 {
 		t.Fatalf("set %+v", set)
 	}
 	doc, err := set.Document()

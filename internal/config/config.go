@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -74,11 +75,15 @@ type Config struct {
 	Instance string `json:"instance"`
 	// GatewayHost is what endpoints return: host[:port], without a scheme,
 	// as clients reach the gateway.
-	GatewayHost string             `json:"gateway_host"`
-	Database    Database           `json:"database"`
-	Secrets     Secrets            `json:"secrets"`
-	ObjectStore ObjectStore        `json:"object_store"`
-	Execd       Execd              `json:"execd"`
+	GatewayHost string      `json:"gateway_host"`
+	Database    Database    `json:"database"`
+	Secrets     Secrets     `json:"secrets"`
+	ObjectStore ObjectStore `json:"object_store"`
+	Execd       Execd       `json:"execd"`
+	// EgressProxy, when set, is the forward proxy every sandbox's workload
+	// is pointed at (HTTP_PROXY and friends). It is part of the runtime
+	// set: a change replaces the warm pods.
+	EgressProxy *EgressProxy       `json:"egress_proxy"`
 	Namespaces  []*Namespace       `json:"namespaces"`
 	Clients     map[string]*Client `json:"clients"`
 	// RuntimesVersion numbers this file's runtimes and execd. They are not
@@ -122,6 +127,34 @@ type ObjectStore struct {
 	PresignTTL      Duration `json:"presign_ttl"`
 	AccessKey       string   `json:"-"`
 	SealedKey       string   `json:"-"`
+}
+
+// EgressProxy is the egress proxy the workload reaches the internet through.
+type EgressProxy struct {
+	// URL is http://host:port, without credentials: each pod gets its own.
+	URL string `json:"url"`
+	// NoProxy lists hosts reached directly, NO_PROXY's syntax (".svc",
+	// "10.96.0.0/12", "minio.ns.svc:9000").
+	NoProxy []string `json:"no_proxy"`
+}
+
+// check refuses a URL that is not http://host:port.
+func (p *EgressProxy) check() error {
+	u, err := url.Parse(p.URL)
+	if err != nil || u.Scheme != "http" || u.Hostname() == "" || u.Port() == "" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("egress_proxy.url: http://host:port, without credentials or path")
+	}
+	return checkNoProxy("egress_proxy.no_proxy", p.NoProxy)
+}
+
+func checkNoProxy(what string, xs []string) error {
+	for _, x := range xs {
+		if x == "" || strings.ContainsAny(x, ", \t\n") {
+			return fmt.Errorf("%s: %q: one host, domain or CIDR per entry", what, x)
+		}
+	}
+	return nil
 }
 
 type Execd struct {
@@ -202,6 +235,9 @@ type Runtime struct {
 	// Egress, when set, lets a create carry a networkPolicy: domains its
 	// sandbox may reach. Without it, a networkPolicy is refused.
 	Egress *EgressPolicy `json:"egress"`
+	// NoProxy adds hosts this runtime's workload reaches without the egress
+	// proxy (its callers' control planes), to egress_proxy.no_proxy.
+	NoProxy []string `json:"no_proxy"`
 
 	Name string      `json:"-"`
 	Pod  *corev1.Pod `json:"-"`
@@ -222,6 +258,8 @@ type Runtime struct {
 	// runtime set it belongs to.
 	TemplateYAML []byte `json:"-"`
 	ExecdSpec    Execd  `json:"-"`
+	// Proxy is the set's egress proxy (nil: none), as ExecdSpec its execd.
+	Proxy *EgressProxy `json:"-"`
 }
 
 // CreatesPerMinute is MaxCreatesPerMinute or its default.
@@ -462,11 +500,16 @@ func (c *Config) load() error {
 	if c.Execd.ImagePullPolicy == "" {
 		c.Execd.ImagePullPolicy = string(corev1.PullIfNotPresent)
 	}
-	url, err := readSecret(c.path(c.Database.URLFile), "database.url_file")
+	if c.EgressProxy != nil {
+		if err := c.EgressProxy.check(); err != nil {
+			return err
+		}
+	}
+	dbURL, err := readSecret(c.path(c.Database.URLFile), "database.url_file")
 	if err != nil {
 		return err
 	}
-	c.Database.URL = string(url)
+	c.Database.URL = string(dbURL)
 	if c.Secrets.Master, err = readSecret(c.path(c.Secrets.MasterKeyFile), "secrets.master_key_file"); err != nil {
 		return err
 	}
@@ -513,7 +556,7 @@ func (c *Config) load() error {
 		if err != nil {
 			return fmt.Errorf("runtime %s: template: %w", name, err)
 		}
-		if err := buildRuntime(r, raw, c.Execd, ns); err != nil {
+		if err := buildRuntime(r, raw, c.Execd, c.EgressProxy, ns); err != nil {
 			return fmt.Errorf("runtime %s: %w", name, err)
 		}
 	}
@@ -626,7 +669,7 @@ func checkRuntimes(runtimes map[string]*Runtime, namespaces []*Namespace) error 
 
 // buildRuntime checks a runtime and fills in what follows from it, from its
 // template's YAML and the execd it runs with; ns is the namespaces it may use.
-func buildRuntime(r *Runtime, raw []byte, ex Execd, ns map[string]bool) error {
+func buildRuntime(r *Runtime, raw []byte, ex Execd, proxy *EgressProxy, ns map[string]bool) error {
 	if strings.Trim(r.Name, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" || len(r.Name) > 40 || r.Name == "" {
 		return errors.New("a runtime name is lowercase letters, digits and dashes, at most 40")
 	}
@@ -666,6 +709,9 @@ func buildRuntime(r *Runtime, raw []byte, ex Execd, ns map[string]bool) error {
 		}
 		r.PortSet = append(r.PortSet, pr)
 	}
+	if err := checkNoProxy("no_proxy", r.NoProxy); err != nil {
+		return err
+	}
 	if r.Egress != nil && r.Egress.MaxDomains < 1 {
 		return errors.New("egress.max_domains: at least 1")
 	}
@@ -691,7 +737,7 @@ func buildRuntime(r *Runtime, raw []byte, ex Execd, ns map[string]bool) error {
 	if err := checkTemplate(r); err != nil {
 		return fmt.Errorf("template %s: %w", r.Template, err)
 	}
-	r.TemplateYAML, r.ExecdSpec = raw, ex
+	r.TemplateYAML, r.ExecdSpec, r.Proxy = raw, ex, proxy
 	r.Hash = podHash(raw, ex, r)
 	return nil
 }
@@ -710,11 +756,17 @@ type podShape struct {
 	Credential   *Credential
 	SnapshotVol  string
 	SnapshotSize string
+	// Empty without a proxy, so a set without one keeps its hash.
+	Proxy   *EgressProxy `json:",omitempty"`
+	NoProxy []string     `json:",omitempty"`
 }
 
 func podHash(template []byte, ex Execd, r *Runtime) string {
 	ps := podShape{Template: template, Execd: ex, ExecdMode: r.Execd, Start: r.Start, Container: r.Container,
 		Credential: r.Credential}
+	if r.Proxy != nil {
+		ps.Proxy, ps.NoProxy = r.Proxy, r.NoProxy
+	}
 	if r.Snapshot != nil {
 		ps.SnapshotVol, ps.SnapshotSize = r.Snapshot.Volume, strconv.FormatInt(r.MaxBytes, 10)
 	}

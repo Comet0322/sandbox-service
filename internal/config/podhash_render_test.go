@@ -119,6 +119,8 @@ func TestPodHashFollowsThePod(t *testing.T) {
 		{"container", execd, strings.Replace(renderTemplate, "      image: example/side:1", "      image: example/side:1\n      command: [sleep, infinity]\n      securityContext: {runAsUser: 1002}\n      volumeMounts: [{name: home, mountPath: /home/pod}]", 1), strings.Replace(baseRuntime, "container: work", "container: side", 1), true},
 		{"credential env", execd, renderTemplate, strings.Replace(baseRuntime, "{env: TOKEN}", "{env: OTHER}", 1), true},
 		{"credential container", execd, renderTemplate, strings.Replace(baseRuntime, "{env: TOKEN}", "{env: TOKEN, container: side}", 1), true},
+		{"no_proxy without a proxy", execd, renderTemplate, add("no_proxy: [a.svc]"), false},
+		{"egress_proxy", execd + "\negress_proxy: {url: \"http://proxy.ns.svc:3128\"}", renderTemplate, baseRuntime, true},
 		{"snapshot max_size", execd, renderTemplate, strings.Replace(baseRuntime, "max_size: 1Gi", "max_size: 2Gi", 1), true},
 		{"snapshot volume", execd, strings.Replace(renderTemplate, "volumeMounts: [{name: home, mountPath: /home/pod}]", "volumeMounts: [{name: home, mountPath: /home/pod}, {name: other, mountPath: /other}]", 1), strings.Replace(baseRuntime, "volume: home", "volume: other", 1), true},
 	}
@@ -134,5 +136,42 @@ func TestPodHashFollowsThePod(t *testing.T) {
 				t.Fatalf("the pod changed: %v, but the hash changed: %v", podMoved, hashMoved)
 			}
 		})
+	}
+}
+
+// TestProxyEnv: with an egress proxy, the workload container (only) gets
+// the proxy with its pod's token, in place of the template's values, and
+// NO_PROXY is the global list then the runtime's.
+func TestProxyEnv(t *testing.T) {
+	const execd = "{image: example/execd:1}\negress_proxy: {url: \"http://proxy.ns.svc:3128\", no_proxy: [.svc, 10.0.0.0/8]}"
+	tmpl := strings.Replace(renderTemplate, "      command: [\"tail\", \"-f\", \"/dev/null\"]",
+		"      command: [\"tail\", \"-f\", \"/dev/null\"]\n      env: [{name: HTTPS_PROXY, value: http://elsewhere:1}, {name: KEEP, value: x}, {name: no_proxy, value: '*'}]", 1)
+	c := load(t, execd, tmpl, baseRuntime+"    no_proxy: [manager.example]\n")
+	keys, _ := secret.New(c.Secrets.Master, c.Secrets.Payload)
+	pd := kube.New(fake.NewClientset(), c.Instance, nil, nil).Render(c, c.Runtimes["r1"], keys, kube.PodSpec{Name: "p", Namespace: "a"})
+	got := map[string][]string{}
+	for _, e := range pd.Spec.Containers[0].Env {
+		got[e.Name] = append(got[e.Name], e.Value)
+	}
+	proxy := "http://sandbox:" + keys.Egress("p") + "@proxy.ns.svc:3128"
+	want := map[string][]string{"KEEP": {"x"}, "TOKEN": {keys.Credential("p")},
+		"HTTP_PROXY": {proxy}, "HTTPS_PROXY": {proxy}, "http_proxy": {proxy}, "https_proxy": {proxy},
+		"NO_PROXY": {".svc,10.0.0.0/8,manager.example"}, "no_proxy": {".svc,10.0.0.0/8,manager.example"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("workload env\n got %v\nwant %v", got, want)
+	}
+	for _, ct := range pd.Spec.Containers[1:] {
+		for _, e := range ct.Env {
+			if strings.Contains(strings.ToLower(e.Name), "proxy") {
+				t.Errorf("container %s got %s", ct.Name, e.Name)
+			}
+		}
+	}
+	other := load(t, execd, tmpl, baseRuntime+"    no_proxy: [other.example]\n")
+	if other.Runtimes["r1"].Hash == c.Runtimes["r1"].Hash {
+		t.Error("a runtime's no_proxy does not move the pod hash")
+	}
+	if c.RuntimeSet().Format != 2 || load(t, "{image: example/execd:1}", renderTemplate, baseRuntime).RuntimeSet().Format != 1 {
+		t.Error("format 2 is for a set with a proxy only")
 	}
 }

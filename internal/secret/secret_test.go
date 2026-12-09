@@ -54,3 +54,36 @@ func TestSeal(t *testing.T) {
 		t.Fatal("opened with another sandbox's AAD")
 	}
 }
+
+func TestEgress(t *testing.T) {
+	k := keys(t)
+	tok := k.Egress("sbx-a-warm-1")
+	if !strings.HasPrefix(tok, "sbe_sbx-a-warm-1.") {
+		t.Fatalf("token shape %q", tok)
+	}
+	if pod, err := k.ParseEgress(tok); err != nil || pod != "sbx-a-warm-1" {
+		t.Fatalf("%v %s", err, pod)
+	}
+	other, _ := New([]byte(strings.Repeat("x", 32)), []byte(strings.Repeat("p", 32)))
+	_, mac, _ := strings.Cut(tok, ".")
+	for _, bad := range []string{
+		"", "sbe_", "sbe_.", tok[4:], "sbe_other-pod." + mac, tok + "0", other.Egress("sbx-a-warm-1"),
+		k.Route("c", "sbx-a-warm-1", 1),
+	} {
+		if _, err := k.ParseEgress(bad); err == nil {
+			t.Errorf("%q verified", bad)
+		}
+	}
+}
+
+func FuzzParseEgress(f *testing.F) {
+	k, _ := New([]byte(strings.Repeat("m", 32)), []byte(strings.Repeat("p", 32)))
+	f.Add(k.Egress("pod-1"))
+	f.Add("sbe_a.b")
+	f.Fuzz(func(t *testing.T, s string) {
+		pod, err := k.ParseEgress(s)
+		if err == nil && k.Egress(pod) != s {
+			t.Fatalf("%q verified as pod %q", s, pod)
+		}
+	})
+}

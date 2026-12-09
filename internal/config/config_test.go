@@ -147,7 +147,7 @@ func TestExamples(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := buildRuntime(r, tmpl, c.Execd, ns); err != nil {
+			if err := buildRuntime(r, tmpl, c.Execd, nil, ns); err != nil {
 				t.Fatalf("%s: runtime %s: %v", dir, name, err)
 			}
 		}

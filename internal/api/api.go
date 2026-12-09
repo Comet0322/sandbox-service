@@ -80,6 +80,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/snapshots/{id}", s.auth(s.getSnapshot))
 	mux.HandleFunc("DELETE /v1/snapshots/{id}", s.auth(s.deleteSnapshot))
 	mux.HandleFunc("GET /v1/resolve", s.resolverAuth(s.resolve))
+	mux.HandleFunc("POST /v1/resolve", s.resolverAuth(s.resolveToken))
 	mux.HandleFunc("/v1/", s.auth(func(w http.ResponseWriter, r *http.Request, _ string, _ *config.Client) {
 		writeErr(w, http.StatusNotImplemented, "NOT_IMPLEMENTED", r.Method+" "+r.URL.Path+" is not supported by this sandbox service")
 	}))
@@ -100,7 +101,7 @@ func (s *Server) auth(h handler) http.HandlerFunc {
 			return
 		}
 		if cl.Resolver {
-			writeErr(w, http.StatusForbidden, "FORBIDDEN", "a resolver may only use GET /v1/resolve")
+			writeErr(w, http.StatusForbidden, "FORBIDDEN", "a resolver may only use /v1/resolve")
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
@@ -124,6 +125,7 @@ func (s *Server) resolverAuth(h handler) http.HandlerFunc {
 			writeErr(w, http.StatusForbidden, "FORBIDDEN", "only a resolver client may resolve")
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		h(w, r, name, cl)
 	}
 }
@@ -492,6 +494,12 @@ type resolveJSON struct {
 	Metadata       map[string]string `json:"metadata"`
 	Generation     int               `json:"generation"`
 	State          string            `json:"state"`
+	// Egress is the sandbox's policy, in an answer by proxy token only.
+	Egress *resolveEgressJSON `json:"egress,omitempty"`
+}
+
+type resolveEgressJSON struct {
+	Domains []string `json:"domains"`
 }
 
 // resolve answers which sandbox a pod address belongs to, for a gateway
@@ -518,6 +526,11 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request, _ string, cl *c
 		s.internal(w, "resolve", err)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, s.resolveJSON(sb))
+}
+
+func (s *Server) resolveJSON(sb *store.Sandbox) resolveJSON {
 	out := resolveJSON{SandboxID: sb.ID, Client: sb.Client, Runtime: sb.Runtime, Namespace: sb.Namespace, Pod: sb.Pod,
 		Metadata: sb.Metadata, Generation: sb.Generation, State: sb.State}
 	if rt := s.rts.Get(sb.Runtime); rt != nil {
@@ -525,6 +538,58 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request, _ string, cl *c
 	}
 	if out.Metadata == nil {
 		out.Metadata = map[string]string{}
+	}
+	return out
+}
+
+type resolveTokenRequest struct {
+	ProxyToken string `json:"proxyToken"`
+	SourceIP   string `json:"sourceIp"`
+}
+
+// resolveToken answers which sandbox an egress proxy token belongs to, and
+// the domains it may reach, for the proxy. The token names the pod; the
+// pod's bound sandbox must be Running, and the address the proxy saw must
+// be that pod's, live. Every other case is 404, and nothing echoes the
+// token. It comes in the body, so no URL or access log carries it.
+func (s *Server) resolveToken(w http.ResponseWriter, r *http.Request, _ string, cl *config.Client) {
+	var req resolveTokenRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || req.ProxyToken == "" {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "proxyToken and sourceIp are required")
+		return
+	}
+	addr, err := netip.ParseAddr(req.SourceIP)
+	if err != nil || addr.Zone() != "" {
+		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "proxyToken and sourceIp are required")
+		return
+	}
+	ip := addr.Unmap().String()
+	notFound := func() { writeErr(w, http.StatusNotFound, "NOT_FOUND", "no running sandbox has this token and address") }
+	pod, err := s.keys.ParseEgress(req.ProxyToken)
+	if err != nil {
+		notFound()
+		return
+	}
+	sb, err := s.st.SandboxOnPod(r.Context(), pod)
+	if errors.Is(err, store.ErrNotFound) {
+		notFound()
+		return
+	}
+	if err != nil {
+		s.internal(w, "resolve", err)
+		return
+	}
+	if sb.PodIP != ip || (len(cl.ResolveRuntimes) > 0 && !slices.Contains(cl.ResolveRuntimes, sb.Runtime)) ||
+		!s.eng.PodLive(sb.Namespace, sb.Pod, ip) {
+		notFound()
+		return
+	}
+	out := s.resolveJSON(sb)
+	out.Egress = &resolveEgressJSON{Domains: sb.EgressDomains}
+	if out.Egress.Domains == nil {
+		out.Egress.Domains = []string{}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, out)

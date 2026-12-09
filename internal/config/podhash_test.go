@@ -12,6 +12,7 @@ var (
 		"Runtime.Template": true, "Runtime.Execd": true, "Runtime.Start": true, "Runtime.Container": true,
 		"Runtime.Credential": true, "Credential.Container": true, "Credential.Env": true,
 		"Runtime.Snapshot": true, "Snapshot.Volume": true, "Snapshot.MaxSize": true,
+		"Runtime.NoProxy": true,
 	}
 	// poolFields shape the pool, the sandboxes' lives or the gateway, not
 	// the pod: a change keeps the warm pods.
@@ -29,6 +30,8 @@ var (
 		"Runtime.SnapshotMount": true, "Runtime.MaxBytes": true,
 		// The template as written and the set's execd: both are hashed (podHash's arguments).
 		"Runtime.TemplateYAML": true, "Runtime.ExecdSpec": true,
+		// The set's egress proxy: hashed in podShape.Proxy.
+		"Runtime.Proxy": true,
 	}
 )
 
@@ -71,7 +74,7 @@ func TestRuntimeFieldsClassified(t *testing.T) {
 	}
 	for key, field := range map[string]string{"Runtime.Template": "Template", "Runtime.Execd": "ExecdMode",
 		"Runtime.Start": "Start", "Runtime.Container": "Container", "Runtime.Credential": "Credential",
-		"Snapshot.Volume": "SnapshotVol", "Snapshot.MaxSize": "SnapshotSize"} {
+		"Snapshot.Volume": "SnapshotVol", "Snapshot.MaxSize": "SnapshotSize", "Runtime.NoProxy": "NoProxy"} {
 		if !podFields[key] || !shape[field] {
 			t.Errorf("%s should reach podShape.%s", key, field)
 		}

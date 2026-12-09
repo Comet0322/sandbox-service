@@ -31,10 +31,12 @@ spec:
       command: ["tail", "-f", "/dev/null"]
 `
 
-type engine struct{}
+// engine is the engine as the API sees it: live says whether a pod is
+// live, the only holder of its address.
+type engine struct{ live bool }
 
-func (engine) Nudge()                      {}
-func (engine) PodLive(_, _, _ string) bool { return false }
+func (engine) Nudge()                        {}
+func (e engine) PodLive(_, _, _ string) bool { return e.live }
 
 // testStore opens the database named by SANDBOX_TEST_DATABASE_URL, or skips:
 // a create that passes validation is recorded in Postgres.
@@ -56,6 +58,16 @@ func testStore(t *testing.T) *store.Store {
 // settings are runtimeYAML (indented under r1).
 func newServer(t *testing.T, st *store.Store, runtimeYAML string) http.Handler {
 	t.Helper()
+	h, _ := newServerWith(t, st, runtimeYAML, engine{})
+	return h
+}
+
+const resolverKey = "resolver-key-0123456789"
+
+// newServerWith is newServer with this engine, and a resolver client; it
+// returns the keys too.
+func newServerWith(t *testing.T, st *store.Store, runtimeYAML string, eng Engine) (http.Handler, *secret.Keys) {
+	t.Helper()
 	dir := t.TempDir()
 	w := func(name, content string) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
@@ -68,6 +80,7 @@ func newServer(t *testing.T, st *store.Store, runtimeYAML string) http.Handler {
 	w("ak", "access")
 	w("sk", "secret")
 	w("key-a", clientKey)
+	w("key-r", resolverKey)
 	w("pod.yaml", template)
 	w("config.yaml", `instance: test
 gateway_host: gw.example:8081
@@ -78,6 +91,7 @@ execd: {image: example/execd:1}
 namespaces: [{name: a}]
 clients:
   a: {key_file: key-a, runtimes: [r1], default_runtime: r1}
+  r: {key_file: key-r, resolver: true}
 runtimes_version: 1
 runtimes:
   r1:
@@ -92,7 +106,7 @@ runtimes:
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(cfg, runtimes.Fixed(cfg.RuntimeSet()), st, keys, nil, engine{}, slog.New(slog.NewTextHandler(io.Discard, nil))).Handler()
+	return New(cfg, runtimes.Fixed(cfg.RuntimeSet()), st, keys, nil, eng, slog.New(slog.NewTextHandler(io.Discard, nil))).Handler(), keys
 }
 
 func do(t *testing.T, h http.Handler, method, path string, body any) (int, []byte) {

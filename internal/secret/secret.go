@@ -104,6 +104,32 @@ func (k *Keys) ParseRoute(ticket string) (client, sandbox string, port int, err 
 	return parts[0], parts[1], port, nil
 }
 
+// egressPrefix marks a proxy token.
+const egressPrefix = "sbe_"
+
+// Egress is a pod's egress proxy token: the pod in clear, then its MAC. A
+// pod serves at most one generation, so it names one incarnation.
+func (k *Keys) Egress(pod string) string {
+	return egressPrefix + pod + "." + k.derive("egress", pod)
+}
+
+// ParseEgress checks a proxy token and returns its pod.
+func (k *Keys) ParseEgress(ticket string) (pod string, err error) {
+	rest, ok := strings.CutPrefix(ticket, egressPrefix)
+	if !ok {
+		return "", errors.New("malformed proxy token")
+	}
+	i := strings.LastIndexByte(rest, '.')
+	if i <= 0 {
+		return "", errors.New("malformed proxy token")
+	}
+	pod, mac := rest[:i], rest[i+1:]
+	if !hmac.Equal([]byte(mac), []byte(k.derive("egress", pod))) {
+		return "", errors.New("proxy token does not verify")
+	}
+	return pod, nil
+}
+
 // Seal encrypts plaintext, bound to aad (the sandbox ID).
 func (k *Keys) Seal(plaintext []byte, aad string) ([]byte, error) {
 	nonce := make([]byte, k.aead.NonceSize())

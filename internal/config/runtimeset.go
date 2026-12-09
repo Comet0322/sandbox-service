@@ -16,7 +16,9 @@ import (
 // replica must do with the set (a replica that ignored it would act
 // wrongly); a setting an older replica may safely ignore keeps the format.
 // A replica refuses a set of a higher format (ErrNewerFormat).
-const RuntimeSetFormat = 1
+// Format 2 carries an egress proxy: a replica that ignored it would make
+// pods without one. A set without a proxy is still written as format 1.
+const RuntimeSetFormat = 2
 
 // ErrNewerFormat: the stored set was written by a newer build in a format
 // this one cannot read.
@@ -29,6 +31,7 @@ type RuntimeSet struct {
 	Version  int64
 	Digest   string // of the operator's YAML that made it
 	Execd    Execd
+	Proxy    *EgressProxy
 	Runtimes map[string]*Runtime
 }
 
@@ -44,7 +47,11 @@ func (s *RuntimeSet) Names() []string {
 
 // RuntimeSet is this file's runtimes and execd, to store.
 func (c *Config) RuntimeSet() *RuntimeSet {
-	return &RuntimeSet{Format: RuntimeSetFormat, Version: c.RuntimesVersion, Digest: c.digest, Execd: c.Execd, Runtimes: c.Runtimes}
+	format := 1
+	if c.EgressProxy != nil {
+		format = 2
+	}
+	return &RuntimeSet{Format: format, Version: c.RuntimesVersion, Digest: c.digest, Execd: c.Execd, Proxy: c.EgressProxy, Runtimes: c.Runtimes}
 }
 
 // document is a stored runtime set. Fields a reader does not know are
@@ -54,6 +61,7 @@ type document struct {
 	Version  int64                      `json:"version"`
 	Digest   string                     `json:"digest"`
 	Execd    Execd                      `json:"execd"`
+	Proxy    *EgressProxy               `json:"egress_proxy,omitempty"`
 	Runtimes map[string]json.RawMessage `json:"runtimes"`
 }
 
@@ -66,7 +74,7 @@ type storedRuntime struct {
 
 // Document encodes the set for Postgres.
 func (s *RuntimeSet) Document() ([]byte, error) {
-	d := document{Format: s.Format, Version: s.Version, Digest: s.Digest, Execd: s.Execd, Runtimes: map[string]json.RawMessage{}}
+	d := document{Format: s.Format, Version: s.Version, Digest: s.Digest, Execd: s.Execd, Proxy: s.Proxy, Runtimes: map[string]json.RawMessage{}}
 	for name, r := range s.Runtimes {
 		b, err := json.Marshal(storedRuntime{Runtime: r, TemplateYAML: string(r.TemplateYAML)})
 		if err != nil {
@@ -90,9 +98,14 @@ func ParseRuntimeSet(doc []byte, namespaces []*Namespace) (*RuntimeSet, error) {
 	if d.Format < 1 || d.Version < 1 {
 		return nil, fmt.Errorf("runtime set: format %d, version %d", d.Format, d.Version)
 	}
-	s := &RuntimeSet{Format: d.Format, Version: d.Version, Digest: d.Digest, Execd: d.Execd, Runtimes: map[string]*Runtime{}}
+	s := &RuntimeSet{Format: d.Format, Version: d.Version, Digest: d.Digest, Execd: d.Execd, Proxy: d.Proxy, Runtimes: map[string]*Runtime{}}
 	if s.Execd.Image == "" || s.Execd.Port == 0 || s.Execd.ImagePullPolicy == "" {
 		return nil, errors.New("runtime set: execd image, port and pull policy are required")
+	}
+	if s.Proxy != nil {
+		if err := s.Proxy.check(); err != nil {
+			return nil, fmt.Errorf("runtime set: %w", err)
+		}
 	}
 	ns := map[string]bool{}
 	for _, n := range namespaces {
@@ -105,7 +118,7 @@ func ParseRuntimeSet(doc []byte, namespaces []*Namespace) (*RuntimeSet, error) {
 		}
 		r := sr.Runtime
 		r.Name = name
-		if err := buildRuntime(r, []byte(sr.TemplateYAML), s.Execd, ns); err != nil {
+		if err := buildRuntime(r, []byte(sr.TemplateYAML), s.Execd, s.Proxy, ns); err != nil {
 			return nil, fmt.Errorf("runtime set %d: runtime %s: %w", d.Version, name, err)
 		}
 		s.Runtimes[name] = r
@@ -117,7 +130,8 @@ func ParseRuntimeSet(doc []byte, namespaces []*Namespace) (*RuntimeSet, error) {
 }
 
 // sourceDigest fingerprints what the operator wrote for the runtime set:
-// the YAML's execd and runtimes sections and every template, as written.
+// the YAML's execd, egress_proxy and runtimes sections and every template,
+// as written (egress_proxy only when present, so older digests stand).
 // It does not depend on this build (a newer one that serialises the set
 // differently gets the same digest), so "same version, other content" is
 // caught across versions of the service.
@@ -141,7 +155,15 @@ func sourceDigest(file []byte, runtimes map[string]*Runtime) (string, error) {
 	for name, r := range runtimes {
 		templates[name] = string(r.TemplateYAML)
 	}
-	b, err := json.Marshal(map[string]any{"execd": execd, "runtimes": rts, "templates": templates})
+	src := map[string]any{"execd": execd, "runtimes": rts, "templates": templates}
+	if p, ok := all["egress_proxy"]; ok {
+		var proxy any
+		if err := json.Unmarshal(p, &proxy); err != nil {
+			return "", err
+		}
+		src["egress_proxy"] = proxy
+	}
+	b, err := json.Marshal(src)
 	if err != nil {
 		return "", err
 	}
