@@ -237,4 +237,5 @@ port-forward the gateway to host port 18091, the port sandbox-dev's suites
 also use, so do not run them while another session runs its suites. `up.sh` also
 retags the shared local images `sandbox-service:dev` and `sandbox-execd:dev`.
 Recreate it with `kind create cluster --name sandbox-egress --image kindest/node:v1.34.0 --kubeconfig $KUBECONFIG`
-and then `deploy/dev/up.sh`.
+and then `deploy/dev/up.sh`. `TestResolve` in `test/e2e` needs the multica
+sandbox image in the cluster: `kind load docker-image multica-sandbox-pod:kube-fake --name sandbox-egress`.
