@@ -1,0 +1,48 @@
+# The strict runtime's workload: execd beside it as a sidecar (port 44772,
+# the only port the gateway forwards). PLACEHOLDER image. The service adds
+# the name, labels, owner, the execd sidecar and, for a resume, the restore
+# init container.
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app.kubernetes.io/name: strict-sandbox
+    # A mesh sidecar would be another way out: keep it off.
+    sidecar.istio.io/inject: "false"
+spec:
+  automountServiceAccountToken: false # no Kubernetes API token in the sandbox
+  enableServiceLinks: false           # no *_SERVICE_HOST env naming cluster services
+  terminationGracePeriodSeconds: 10
+  # The gateway by a fixed address, so the workload never needs DNS for it
+  # (PLACEHOLDER: the address in egress-gateway.yaml and the gateway's name).
+  hostAliases:
+    - ip: 10.30.0.10
+      hostnames: [llm-gateway.example.internal]
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    runAsGroup: 1001
+    fsGroup: 1001
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: work
+      image: registry.example.internal/strict-workload:v1 # PLACEHOLDER
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "infinity"]
+      workingDir: /home/work
+      env:
+        - name: MODEL_GATEWAY_URL
+          value: https://llm-gateway.example.internal # PLACEHOLDER
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: ["ALL"]}
+      resources:
+        requests: {cpu: 250m, memory: 512Mi}
+        limits: {memory: 2Gi, ephemeral-storage: 4Gi}
+      volumeMounts:
+        - {name: home, mountPath: /home/work}
+        - {name: tmp, mountPath: /tmp}
+  volumes:
+    - {name: home, emptyDir: {sizeLimit: 4Gi}}
+    - {name: tmp, emptyDir: {sizeLimit: 1Gi}}

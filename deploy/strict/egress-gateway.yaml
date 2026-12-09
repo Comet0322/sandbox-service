@@ -1,0 +1,16 @@
+# The strict runtime's only egress besides DNS and the object store: the one
+# gateway the operator names (the company's model/LLM gateway). It is the
+# runtime's infra_egress in config.yaml and its RUNTIME_EGRESS file for
+# deploy/namespace/render.sh (strict=deploy/strict/egress-gateway.yaml).
+# Keep it to one rule, one address, one port. PLACEHOLDER address and port.
+#
+# A gateway outside the cluster: its address as a /32 (one rule per address
+# if it has several; never a range that covers other hosts).
+- to:
+    - ipBlock: {cidr: 10.30.0.10/32}
+  ports: [{port: 443, protocol: TCP}]
+# A gateway inside the cluster instead: its namespace and pods, e.g.
+# - to:
+#     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ai-gateways}}
+#       podSelector: {matchLabels: {app.kubernetes.io/name: llm-gateway}}
+#   ports: [{port: 8080, protocol: TCP}]

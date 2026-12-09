@@ -117,7 +117,7 @@ func TestLoadRefuses(t *testing.T) {
 
 // TestExamples parses the shipped examples and checks every runtime in them.
 func TestExamples(t *testing.T) {
-	for _, dir := range []string{"../../deploy/examples", "../../deploy/dev"} {
+	for _, dir := range []string{"../../deploy/examples", "../../deploy/dev", "../../deploy/strict"} {
 		raw, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
 		if err != nil {
 			t.Fatal(err)
@@ -180,6 +180,23 @@ func TestExamples(t *testing.T) {
 
 			if p := c.Runtimes["multica-pool"]; p == nil || p.WarmCount() != 1 || p.Credential == nil || p.Snapshot == nil {
 				t.Fatalf("multica-pool: %+v", p)
+			}
+		}
+		if dir == "../../deploy/strict" {
+			// No proxy, the check on, no client's own image, and every
+			// runtime's egress its infra_egress alone.
+			if c.EgressProxy != nil || c.NetworkPolicy == nil || len(c.Registries) != 0 {
+				t.Fatalf("strict: egress_proxy %v, network_policy %v, registries %v", c.EgressProxy, c.NetworkPolicy, c.Registries)
+			}
+			for name, cl := range c.Clients {
+				if cl.ImageOverride {
+					t.Fatalf("strict: client %s has image_override", name)
+				}
+			}
+			for name, r := range c.Runtimes {
+				if r.InfraEgress == "" || r.Egress != nil || len(r.NoProxy) != 0 || len(r.Ports) != 0 {
+					t.Fatalf("strict: runtime %s: %+v", name, r)
+				}
 			}
 		}
 	}
@@ -266,7 +283,8 @@ func TestModelEgress(t *testing.T) {
 }
 
 // TestInfraEgressAndNetworkPolicy: infra_egress's rules are read, stored
-// with the runtime set and fingerprinted; network_policy needs the proxy.
+// with the runtime set and fingerprinted; network_policy takes the proxy's
+// port, or none without egress_proxy (deploy/strict).
 func TestInfraEgressAndNetworkPolicy(t *testing.T) {
 	path := setup(t, goodTemplate, "    template: pod.yaml\n    namespaces: [a]\n    infra_egress: infra.yaml\n")
 	infra := filepath.Join(filepath.Dir(path), "infra.yaml")
@@ -302,7 +320,7 @@ func TestInfraEgressAndNetworkPolicy(t *testing.T) {
 	if err := os.WriteFile(path, []byte(np+string(raw)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "needs egress_proxy") {
+	if c, err := Load(path); err != nil || c.NetworkPolicy.ProxyPort != 0 || c.EgressProxy != nil {
 		t.Fatalf("network_policy without a proxy: %v", err)
 	}
 	proxy := "egress_proxy: {url: http://proxy.svc:3128}\n"

@@ -24,6 +24,16 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+### Added
+
+- `deploy/strict`: the setup to use inside the company. No egress proxy and
+  no internet; a sandbox reaches one named gateway, cluster DNS and the
+  object store, and takes traffic only from the service's pods on execd's
+  port. render.sh takes `EGRESS_PROXY=none` and `INGRESS_PORTS`;
+  `network_policy` no longer needs `egress_proxy` (without it, a policy
+  that lets pods reach the proxy makes the runtime unhealthy). Defaults
+  render as before. No migration.
+
 ### Changed
 
 - **Breaking:** a runtime's `execd` defaults to `workload`, as

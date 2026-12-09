@@ -25,7 +25,8 @@ var ProxyLabels = map[string]string{"app.kubernetes.io/name": "egress-proxy", "a
 
 const nsLabel = "kubernetes.io/metadata.name"
 
-// Base is the egress deploy/namespace/render.sh gives every sandbox pod.
+// Base is the egress deploy/namespace/render.sh gives every sandbox pod:
+// DNS, the object store, and the egress proxy when there is one.
 func Base(np *config.NetworkPolicy) []networkingv1.NetworkPolicyEgressRule {
 	inNS := func(ns string) *metav1.LabelSelector {
 		return &metav1.LabelSelector{MatchLabels: map[string]string{nsLabel: ns}}
@@ -34,18 +35,21 @@ func Base(np *config.NetworkPolicy) []networkingv1.NetworkPolicyEgressRule {
 	if np.ObjectStoreCIDR != "" {
 		store = networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: np.ObjectStoreCIDR}}
 	}
-	return []networkingv1.NetworkPolicyEgressRule{
+	rules := []networkingv1.NetworkPolicyEgressRule{
 		{
 			To: []networkingv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{},
 				PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}}}},
 			Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolUDP, 53), port(corev1.ProtocolTCP, 53)},
 		},
 		{To: []networkingv1.NetworkPolicyPeer{store}, Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolTCP, np.ObjectStorePort)}},
-		{
-			To:    []networkingv1.NetworkPolicyPeer{{NamespaceSelector: inNS(np.ServiceNamespace), PodSelector: &metav1.LabelSelector{MatchLabels: ProxyLabels}}},
-			Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolTCP, np.ProxyPort)},
-		},
 	}
+	if np.ProxyPort == 0 { // no egress_proxy: render.sh's EGRESS_PROXY=none
+		return rules
+	}
+	return append(rules, networkingv1.NetworkPolicyEgressRule{
+		To:    []networkingv1.NetworkPolicyPeer{{NamespaceSelector: inNS(np.ServiceNamespace), PodSelector: &metav1.LabelSelector{MatchLabels: ProxyLabels}}},
+		Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolTCP, np.ProxyPort)},
+	})
 }
 
 func port(proto corev1.Protocol, n int32) networkingv1.NetworkPolicyPort {

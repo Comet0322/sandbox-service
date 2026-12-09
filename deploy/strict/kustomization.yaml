@@ -1,0 +1,30 @@
+# The strict overlay (README.md): the service without the egress proxy. Copy
+# it into your deployment repository next to config.yaml, strict-pod.yaml and
+# egress-gateway.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: sandbox-system # PLACEHOLDER
+resources:
+  - ../service # or https://github.com/Comet0322/sandbox-service//deploy/service?ref=vX.Y.Z
+images:
+  - {name: sandbox-service, newName: registry.example.internal/sandbox-service, newTag: v1} # PLACEHOLDER
+configMapGenerator:
+  - name: sandbox-service-config
+    files: [config.yaml, strict-pod.yaml, egress-gateway.yaml]
+# No egress proxy: nothing runs that a sandbox could reach the internet by.
+patches:
+  - patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: egress-proxy}
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata: {name: egress-proxy}
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata: {name: egress-proxy}

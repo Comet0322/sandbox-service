@@ -6,8 +6,11 @@
 #     network_policy checks them);
 #   - the anchor Deployment (no replicas) the pods name as their owner;
 #   - NetworkPolicies: sandbox pods accept traffic only from the service's
-#     pods, and reach only DNS, the object store and the egress proxy (its
-#     pods in SERVICE_NS, port PROXY_PORT, default 3128), plus their
+#     pods (on INGRESS_PORTS only, when given: space separated ports or
+#     ranges such as 44772 45000-64999), and reach only DNS, the object
+#     store and the egress proxy (its pods in SERVICE_NS, port PROXY_PORT,
+#     default 3128; none with EGRESS_PROXY=none, for a service without
+#     egress_proxy: deploy/strict), plus their
 #     runtime's infra: RUNTIME_EGRESS (space separated runtime=file pairs, each
 #     file a YAML list of NetworkPolicy egress rules) gives each named
 #     runtime's pods, and only those (selected by the sandbox-service/runtime
@@ -35,6 +38,11 @@ if [ -n "${EXTRA_EGRESS_FILE:-}" ]; then
 	exit 1
 fi
 case $proxy_port in '' | *[!0-9]*) echo "render.sh: PROXY_PORT '$proxy_port' is not a port" >&2; exit 1 ;; esac
+case ${EGRESS_PROXY:-on} in on | none) ;; *) echo "render.sh: EGRESS_PROXY '$EGRESS_PROXY' is not on or none" >&2; exit 1 ;; esac
+isport() { # n: 1 to 65535
+	case $1 in '' | *[!0-9]* | 0*) return 1 ;; esac
+	[ "${#1}" -le 5 ] && [ "$1" -le 65535 ]
+}
 set -f # service account names, not patterns
 label() { # name what: refuses anything but a DNS-1123 label
 	case $1 in
@@ -43,6 +51,18 @@ label() { # name what: refuses anything but a DNS-1123 label
 }
 for sa in ${SANDBOX_SERVICE_ACCOUNTS:-}; do label "$sa" "service account"; done
 [ -z "${INSTANCE:-}" ] || label "$INSTANCE" "instance"
+ingress_ports=""
+for p in ${INGRESS_PORTS:-}; do
+	case $p in
+	*-*)
+		lo=${p%%-*} hi=${p#*-}
+		{ isport "$lo" && isport "$hi" && [ "$lo" -lt "$hi" ]; } || { echo "render.sh: INGRESS_PORTS entry '$p' is not a port or a range lo-hi" >&2; exit 1; }
+		ingress_ports="$ingress_ports{port: $lo, endPort: $hi, protocol: TCP}, " ;;
+	*)
+		isport "$p" || { echo "render.sh: INGRESS_PORTS entry '$p' is not a port or a range lo-hi" >&2; exit 1; }
+		ingress_ports="$ingress_ports{port: $p, protocol: TCP}, " ;;
+	esac
+done
 seen=" "
 for pair in ${RUNTIME_EGRESS:-}; do
 	case $pair in
@@ -109,16 +129,23 @@ spec:
     - from:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $svc}}
           podSelector: {matchLabels: {app.kubernetes.io/name: sandbox-service}}
+EOF
+[ -z "$ingress_ports" ] || echo "      ports: [${ingress_ports%, }]"
+cat <<EOF
   egress:
     - to:
         - namespaceSelector: {}
           podSelector: {matchLabels: {k8s-app: kube-dns}}
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+EOF
+if [ "${EGRESS_PROXY:-on}" = on ]; then
+cat <<EOF
     - to:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $svc}}
           podSelector: {matchLabels: {app.kubernetes.io/name: egress-proxy, app.kubernetes.io/part-of: sandbox-service}}
       ports: [{port: $proxy_port, protocol: TCP}]
 EOF
+fi
 if [ -n "${OBJECT_STORE_NAMESPACE:-}" ]; then
 cat <<EOF
     - to:

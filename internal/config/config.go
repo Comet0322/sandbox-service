@@ -89,8 +89,9 @@ type Config struct {
 	// NetworkPolicy, when set, makes control check the NetworkPolicies in
 	// its namespaces: a runtime whose pods one lets reach more than DNS,
 	// the object store, the egress proxy and its infra_egress is unhealthy.
-	// It repeats what deploy/namespace/render.sh was given. Needs
-	// egress_proxy.
+	// It repeats what deploy/namespace/render.sh was given. Without
+	// egress_proxy (render.sh's EGRESS_PROXY=none, deploy/strict) no pod
+	// may reach a proxy either.
 	NetworkPolicy *NetworkPolicy `json:"network_policy"`
 	// Registries are the registry hosts an image_override client's image
 	// may come from ("docker.io", "ghcr.io", "registry.example:5000").
@@ -172,7 +173,8 @@ func proxyPort(u *url.URL) (int32, error) {
 }
 
 // NetworkPolicy is render.sh's view of the network: every sandbox pod
-// reaches DNS (kube-dns, port 53), the object store and the egress proxy.
+// reaches DNS (kube-dns, port 53), the object store and the egress proxy
+// (none without egress_proxy).
 type NetworkPolicy struct {
 	// ServiceNamespace is render.sh's second argument: the egress proxy's
 	// pods run there.
@@ -182,7 +184,7 @@ type NetworkPolicy struct {
 	ObjectStoreNamespace string `json:"object_store_namespace"`
 	ObjectStoreCIDR      string `json:"object_store_cidr"`
 	ObjectStorePort      int32  `json:"object_store_port"`
-	// ProxyPort is the port of egress_proxy.url.
+	// ProxyPort is the port of egress_proxy.url; 0 without egress_proxy.
 	ProxyPort int32 `json:"-"`
 }
 
@@ -557,11 +559,10 @@ func (c *Config) load() error {
 		}
 	}
 	if np := c.NetworkPolicy; np != nil {
-		if c.EgressProxy == nil {
-			return errors.New("network_policy needs egress_proxy")
+		if c.EgressProxy != nil {
+			u, _ := url.Parse(c.EgressProxy.URL)
+			np.ProxyPort, _ = proxyPort(u) // checked with egress_proxy
 		}
-		u, _ := url.Parse(c.EgressProxy.URL)
-		np.ProxyPort, _ = proxyPort(u) // checked with egress_proxy
 		if np.ServiceNamespace == "" {
 			return errors.New("network_policy.service_namespace is required")
 		}

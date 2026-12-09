@@ -114,3 +114,25 @@ func TestViolationAnyPolicy(t *testing.T) {
 		t.Fatalf("violation %q", got)
 	}
 }
+
+// TestBaseWithoutProxy: without egress_proxy (ProxyPort 0) the base is DNS
+// and the object store only, so a rule to the proxy is a violation.
+func TestBaseWithoutProxy(t *testing.T) {
+	strict := *np
+	strict.ProxyPort = 0
+	if got := len(Base(&strict)); got != 2 {
+		t.Fatalf("base rules %d, want DNS and the object store", got)
+	}
+	toProxy := policy(t, `  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: sandbox-system}}, podSelector: {matchLabels: {app.kubernetes.io/name: egress-proxy, app.kubernetes.io/part-of: sandbox-service}}}]
+      ports: [{port: 3128, protocol: TCP}]
+`)
+	if v := Violation([]*networkingv1.NetworkPolicy{toProxy}, podLabels, Base(&strict)); v == "" {
+		t.Fatal("a rule to the proxy passes without egress_proxy")
+	}
+	if v := Violation([]*networkingv1.NetworkPolicy{toProxy}, podLabels, Base(np)); v != "" {
+		t.Fatalf("with the proxy: %s", v)
+	}
+}

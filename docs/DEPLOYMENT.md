@@ -93,7 +93,9 @@ those pods.
 The bundle allows sandbox pods to receive traffic only from the service's
 pods, and to reach only DNS, the object store and the egress proxy (its pods
 in the service namespace, the second argument, on `PROXY_PORT`, default
-3128). Each `runtime=file` pair of `RUNTIME_EGRESS` adds a NetworkPolicy that
+3128). `EGRESS_PROXY=none` leaves the proxy out, and `INGRESS_PORTS` (space
+separated ports or `lo-hi` ranges) limits the traffic received to those
+ports: the strict setup, `deploy/strict/README.md`. Each `runtime=file` pair of `RUNTIME_EGRESS` adds a NetworkPolicy that
 gives that runtime's pods, and only those (selected by their
 `sandbox-service/runtime` label), the egress rules in the file: its infra,
 for Multica pods the sandbox manager, the git MCP and the model gateway; for
@@ -483,6 +485,15 @@ A sandbox reaches the internet only through the egress proxy
 (`deploy/service/egress-proxy.yaml`), and only the domains its create's
 `networkPolicy` names. The parts:
 
+**Inside the company, use the strict setup instead:
+[`deploy/strict/README.md`](../deploy/strict/README.md).** No egress proxy
+and no internet: a sandbox reaches one gateway the operator names (its
+runtime's `infra_egress`), cluster DNS and the object store (snapshots are
+uploaded and restored from the pod), and takes traffic only from the
+service's pods on execd's port. render.sh takes `EGRESS_PROXY=none` (no
+proxy rule) and `INGRESS_PORTS` (ingress on those ports only) for it, and
+`network_policy` works without `egress_proxy`.
+
 - **The proxy.** `egress_proxy.url` in `config.yaml`. Every workload gets
   `HTTP_PROXY`, `HTTPS_PROXY` (and lower case) with a token of its own pod.
   The proxy resolves the token with the service, allows the sandbox's
@@ -501,7 +512,8 @@ A sandbox reaches the internet only through the egress proxy
   closed.
 - **The check.** With `network_policy` in `config.yaml` (it repeats
   render.sh's inputs: `service_namespace`, `object_store_namespace` or
-  `object_store_cidr`, `object_store_port`; it needs `egress_proxy`), control
+  `object_store_cidr`, `object_store_port`; without `egress_proxy` no pod may
+reach a proxy, as render.sh's `EGRESS_PROXY=none` renders), control
   watches every NetworkPolicy in its namespaces. NetworkPolicies add up per
   pod, so one policy is enough to widen a pod's egress. A runtime is
   **unhealthy** when any policy that selects its pods (its `podSelector`,
@@ -523,6 +535,7 @@ A sandbox reaches the internet only through the egress proxy
 internet: a sandbox can leak data in DNS queries for a domain whose
 nameserver someone watches. It is not closed here; restrict DNS forwarding
 (a CoreDNS policy, an egress DNS filter) if that matters to you.
+`deploy/strict/README.md` lists the ways to do it.
 
 ## Image override
 

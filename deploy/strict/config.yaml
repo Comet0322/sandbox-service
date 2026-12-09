@@ -1,0 +1,71 @@
+# The strict configuration (deploy/strict/README.md): sandboxes reach one
+# gateway, cluster DNS and the object store, and nothing else. Copy it into
+# your overlay and replace every PLACEHOLDER. Everything not shown here is as
+# in deploy/examples/config.yaml.
+
+instance: prod
+
+gateway_host: sandbox-gateway.sandbox-system.svc.cluster.local:8081 # PLACEHOLDER
+
+database:
+  url_file: /etc/sandbox-service-secrets/database-url
+secrets:
+  master_key_file: /etc/sandbox-service-secrets/master-key
+  payload_key_file: /etc/sandbox-service-secrets/payload-key
+
+# Sandbox pods upload their snapshot (curl in execd, a presigned PUT) and
+# download it on resume (the restore init container, a presigned GET), so
+# they reach the object store directly. Use the company's own store, never a
+# public endpoint (README: known limits).
+object_store:
+  endpoint: minio.example.internal:9000   # PLACEHOLDER: as the service reaches it
+  presign_endpoint: ""                    # as sandbox pods reach it, when different
+  secure: false
+  bucket: sandbox-snapshots               # PLACEHOLDER
+  prefix: ""
+  access_key_file: /etc/sandbox-service-secrets/s3-access-key
+  secret_key_file: /etc/sandbox-service-secrets/s3-secret-key
+  presign_ttl: 10m
+
+execd:
+  image: registry.example.internal/sandbox-execd:v0.4.0 # PLACEHOLDER
+  image_pull_policy: IfNotPresent
+
+# No egress_proxy: no sandbox gets HTTP(S)_PROXY and none may reach a proxy.
+# There is no way to the internet.
+
+# What deploy/namespace/render.sh was given (with EGRESS_PROXY=none). Control
+# watches the namespaces' NetworkPolicies: a strict runtime whose pods any
+# policy lets reach more than DNS, the object store and its infra_egress
+# (the gateway) refuses creates and resumes (503 RUNTIME_UNHEALTHY).
+network_policy:
+  service_namespace: sandbox-system   # PLACEHOLDER: render.sh's SERVICE_NS
+  object_store_cidr: 10.20.0.15/32    # PLACEHOLDER: OBJECT_STORE_CIDR (or object_store_namespace)
+  object_store_port: 9000
+
+# Strict sandboxes get namespaces of their own: no other runtime's pods, and
+# no other NetworkPolicy than render.sh's.
+namespaces:
+  - {name: strict-sandboxes, soft_cap: 40, owner: deployment/sandbox-pods} # PLACEHOLDER
+
+# No image_override (a client's own image is its own code) and no registries.
+clients:
+  strict-caller: {key_file: /etc/sandbox-service-secrets/client-strict, runtimes: [strict], default_runtime: strict} # PLACEHOLDER
+
+runtimes_version: 1
+runtimes:
+  strict:
+    template: strict-pod.yaml
+    namespaces: [strict-sandboxes]
+    # Its pods call the model gateway themselves.
+    model_egress: true
+    # The gateway, and only it (render.sh's RUNTIME_EGRESS for this runtime).
+    infra_egress: egress-gateway.yaml
+    # No no_proxy (there is no proxy), no egress (a create's networkPolicy
+    # is refused with 400), no ports (the gateway forwards execd only).
+    warm: 2
+    max: 40
+    start_timeout: 3m
+    expiry: {default: 2h, max: 24h}
+    paused_ttl: 12h
+    snapshot: {volume: home, include: ["."], max_size: 2Gi, retain: 12h}
