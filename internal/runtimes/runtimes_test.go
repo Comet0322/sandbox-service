@@ -83,7 +83,7 @@ clients:
   a: {key_file: key-a, runtimes: [r1]}
 runtimes_version: %d
 runtimes:
-  r1: {template: pod.yaml, namespaces: [%s], warm: %d, max: 10}
+  r1: {template: pod.yaml, execd: sidecar, namespaces: [%s], warm: %d, max: 10}
 `, ns, v, ns, warm))
 	c, err := config.Load(filepath.Join(dir, "config.yaml"))
 	if err != nil {

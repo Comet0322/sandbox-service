@@ -217,8 +217,9 @@ func (e *Engine) bind(ctx context.Context, sb *store.Sandbox, p *store.Pod) erro
 	ticket := e.keys.Execd(sb.ID, sb.Generation)
 	b := execd.Binding{SandboxID: sb.ID, Generation: uint64(sb.Generation), AccessTicketHash: secret.Hash(ticket), Envs: env}
 	rt := e.runtime(sb.Runtime)
-	bases := []string{e.serviceBase(rt, p.IP)}
-	if rt.InWorkload() {
+	service, inWorkload := execdOf(rt, e.kc.Get(p.Namespace, p.Name), p.IP)
+	bases := []string{service}
+	if inWorkload {
 		bases = append(bases, e.clientBase(rt, p.IP))
 	}
 	for i, base := range bases {
@@ -300,7 +301,7 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 	}
 	snapID := fmt.Sprintf("pause-%s-%d-%s", sb.ID, sb.Generation, secret.RandomID(3))
 	sn := &store.Snapshot{ID: snapID, Client: sb.Client, Runtime: sb.Runtime, SandboxID: sb.ID,
-		ObjectKey: e.obj.Key(e.cfg.Instance, sb.ID, snapID), CreatedAt: time.Now()}
+		ObjectKey: e.obj.Key(e.cfg.Instance, sb.ID, snapID)}
 	if err := e.st.InsertPauseSnapshot(ctx, sn); err != nil {
 		return err
 	}

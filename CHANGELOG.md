@@ -40,21 +40,28 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
     like the old ones). Bound pods stay until their sandbox ends or
     pauses; a resume renders the runtime's current mode. Runtimes that
     already set `execd` keep their hash.
-  - **Rollout:** while the stored runtime set has a runtime without
-    `execd`, old and new replicas read it as different modes and hashes
-    and replace each other's warm pods (ADR 0004). Either set `execd` on
-    every runtime and raise `runtimes_version` before the rollout (then a
-    rolling update), or roll out with `Recreate`.
+  - The service reaches a pod's execd on the ports the pod was rendered
+    with, so a bound pod rendered in sidecar mode keeps working (and
+    pausing) after its runtime changes mode.
 
-- A pause stops (`SIGSTOP`) the sandbox's processes before its snapshot,
-  through the execd clients use, so nothing writes while tar runs; a file
-  that changes anyway fails the pause. Once they are stopped, a failed
-  pause deletes the pod and leaves the sandbox `Failed` (`PAUSE_FAILED`)
-  instead of `Running`, and activity no longer cancels it; so does a
-  retry after a replica crashed past the stop (its pause snapshot row
-  marks it). In sidecar mode
-  the template's own container is out of execd's reach and is not stopped.
-  Client snapshots are unchanged. No migration; a rolling update.
+- A pause stops (`SIGSTOP`) the sandbox's processes, every execd but
+  excepted, before its snapshot, through the execd clients use, so
+  nothing writes while tar runs; a file that changes anyway fails the
+  pause. Once they are stopped, a failed pause deletes the pod and leaves
+  the sandbox `Failed` (`PAUSE_FAILED`) instead of `Running`, and
+  activity no longer cancels it; so does a retry after a replica crashed
+  past the stop (its pause snapshot row marks it, timed by Postgres). In
+  sidecar mode the template's own container is out of execd's reach and
+  is not stopped. While a sandbox is `Pausing`, the gateway no longer
+  forwards: it holds the request as for a paused sandbox (an auto-pause
+  still gives way, before the stop, and the request is then served).
+  Client snapshots are unchanged. No migration.
+
+**Rollout: `Recreate`** (no old and new control replicas at once). An
+old replica does not know the pause marker and could return a stopped
+sandbox to `Running`, and while the stored runtime set has a runtime
+without `execd` the two versions read it as different modes and hashes
+and replace each other's warm pods (ADR 0004).
 
 ## [v0.4.0] - 2026-12-09
 

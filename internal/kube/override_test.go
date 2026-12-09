@@ -198,3 +198,19 @@ func TestRenderWithoutOverrideKeepsTheTemplate(t *testing.T) {
 		t.Errorf("workload %+v", w)
 	}
 }
+
+// TestExecdPorts reads back from a rendered pod where its execds are, in
+// either mode.
+func TestExecdPorts(t *testing.T) {
+	for _, tc := range []struct {
+		mode       string
+		service    int
+		inWorkload bool
+	}{{"sidecar", 44772, false}, {"workload", 44773, true}} {
+		pd := renderOverride(t, loadOverride(t, "    execd: "+tc.mode+"\n"), nil)
+		service, inWorkload, ok := kube.ExecdPorts(pd)
+		if !ok || service != tc.service || inWorkload != tc.inWorkload {
+			t.Errorf("%s: service %d, in workload %v, ok %v; want %d, %v", tc.mode, service, inWorkload, ok, tc.service, tc.inWorkload)
+		}
+	}
+}

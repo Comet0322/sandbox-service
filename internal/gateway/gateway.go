@@ -226,16 +226,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch sb.State {
 	case store.Running:
 	case store.Pausing:
-		// An automatic pause gives way to traffic: record it now and keep
-		// forwarding. A pause asked for by the client goes on: wait for it
-		// (writes now would be lost with the pod), then wake if allowed.
+		// Never forward into a pause: its processes may be stopped and a
+		// write now would be lost with the pod. An automatic pause gives
+		// way to traffic before the stop: record it now; the request waits
+		// for Running again, or for the pause and then a wake if allowed.
 		if sb.AutoPause {
 			_ = g.st.RecordActivity(r.Context(), map[string]time.Time{sb.ID: time.Now()})
 		}
-		if sb.PodIP == "" || !sb.AutoPause {
-			if sb, ok = g.wake(w, r, sb); !ok {
-				return
-			}
+		if sb, ok = g.wake(w, r, sb); !ok {
+			return
 		}
 	case store.Paused, store.Resuming:
 		if sb, ok = g.wake(w, r, sb); !ok {

@@ -179,7 +179,7 @@ func stormConfig(t *testing.T, dbURL string, execdPort int, r stormRuntime) *con
 		extra += "\n    max_creates_per_minute: " + strconv.Itoa(r.perMinute)
 	}
 	if r.addR2 {
-		extra += "\n  r2: {template: pod.yaml, namespaces: [sb], warm: 1, max: 2}"
+		extra += "\n  r2: {template: pod.yaml, execd: sidecar, namespaces: [sb], warm: 1, max: 2}"
 	}
 	w("config.yaml", fmt.Sprintf(`instance: storm
 gateway_host: gw.example:8081
@@ -194,6 +194,7 @@ runtimes_version: %d
 runtimes:
   r1:
     template: pod.yaml
+    execd: sidecar
     namespaces: [sb]
     warm: %d
     max: %d%s

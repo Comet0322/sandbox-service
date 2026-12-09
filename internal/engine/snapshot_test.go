@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/Comet0322/sandbox-service/internal/config"
 	"github.com/Comet0322/sandbox-service/internal/kube"
 	"github.com/Comet0322/sandbox-service/internal/store"
@@ -193,8 +195,12 @@ func TestPauseStopsWritersBeforeTar(t *testing.T) {
 	}
 	const line = "0123456789abcdef\n"
 	w := `while :; do printf '0123456789abcdef\n' >> "$F"; done`
-	parent := exec.Command("/bin/sh", "-c", w+" & "+w+" & wait")
-	parent.Env = append(os.Environ(), "F="+filepath.Join(src, "w/log"))
+	// An execd beside them (the service's, under shareProcessNamespace)
+	// must keep running.
+	execd := filepath.Join(t.TempDir(), "execd")
+	write(t, execd, string(must(os.ReadFile(must(os.Executable())))), 0o700)
+	parent := exec.Command("/bin/sh", "-c", `"$X" -test.run=TestHelperExecd & `+w+" & "+w+" & wait")
+	parent.Env = append(os.Environ(), "F="+filepath.Join(src, "w/log"), "X="+execd, "HELPER_EXECD=1")
 	parent.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := parent.Start(); err != nil {
 		t.Fatal(err)
@@ -214,8 +220,9 @@ func TestPauseStopsWritersBeforeTar(t *testing.T) {
 	if err != nil || !strings.Contains(out, "STOPPED") {
 		t.Fatalf("stop: %v\n%s\n%s", err, out, errOut)
 	}
-	// The parent and both writers are stopped (T), none is left running.
-	stopped := 0
+	// The parent and both writers are stopped (T), none is left running;
+	// the execd is not.
+	stopped, execds := 0, 0
 	for _, d := range must(filepath.Glob("/proc/[0-9]*")) {
 		b, err := os.ReadFile(d + "/stat")
 		if err != nil {
@@ -225,10 +232,20 @@ func TestPauseStopsWritersBeforeTar(t *testing.T) {
 		if pgid, _ := strconv.Atoi(f[2]); pgid != parent.Process.Pid {
 			continue
 		}
+		if exe, _ := os.Readlink(d + "/exe"); exe == execd {
+			if f[0] == "T" {
+				t.Fatalf("the execd %s was stopped", d)
+			}
+			execds++
+			continue
+		}
 		if f[0] != "T" {
 			t.Fatalf("%s is %s after the stop, want T", d, f[0])
 		}
 		stopped++
+	}
+	if execds != 1 {
+		t.Fatalf("%d execds seen, want 1", execds)
 	}
 	if stopped < 3 {
 		t.Fatalf("%d processes stopped, want the parent and two writers", stopped)
@@ -254,6 +271,14 @@ func TestPauseStopsWritersBeforeTar(t *testing.T) {
 	if len(got)%len(line) != 0 || strings.Count(string(got), line) != len(got)/len(line) {
 		t.Fatalf("the restored file has a torn line")
 	}
+}
+
+// TestHelperExecd is the stand-in execd TestPauseStopsWritersBeforeTar runs.
+func TestHelperExecd(t *testing.T) {
+	if os.Getenv("HELPER_EXECD") == "" {
+		t.Skip("a helper process")
+	}
+	time.Sleep(10 * time.Minute)
 }
 
 // TestPauseArchiveRefusesChangingFiles: only a pause's archive treats tar's
@@ -305,5 +330,22 @@ func TestPriorPause(t *testing.T) {
 		if got != tc.wantReady || stopped != tc.stopped {
 			t.Errorf("%s: ready %q stopped %v, want %q %v", tc.name, got, stopped, tc.wantReady, tc.stopped)
 		}
+	}
+}
+
+// TestExecdOfFollowsThePod: a pod rendered in sidecar mode is reached on
+// its own ports after its runtime turned to workload mode; a pod the watch
+// does not have is reached by the runtime's mode.
+func TestExecdOfFollowsThePod(t *testing.T) {
+	rt := &config.Runtime{Execd: "workload", ExecdSpec: config.Execd{Port: 44772}}
+	sidecar := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{
+		{Name: "work"},
+		{Name: config.ExecdContainer, Ports: []corev1.ContainerPort{{Name: "execd-service", ContainerPort: 44772}}},
+	}}}
+	if base, w := execdOf(rt, sidecar, "10.0.0.1"); base != "http://10.0.0.1:44772" || w {
+		t.Errorf("sidecar pod: %s, in workload %v", base, w)
+	}
+	if base, w := execdOf(rt, nil, "10.0.0.1"); base != "http://10.0.0.1:44773" || !w {
+		t.Errorf("unknown pod: %s, in workload %v", base, w)
 	}
 }

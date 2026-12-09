@@ -907,10 +907,15 @@ func (s *Store) OrphanPauseSnapshots(ctx context.Context) ([]*Snapshot, error) {
 }
 
 // InsertPauseSnapshot records the snapshot a pause takes, Creating.
+// Its created_at is the database's now(), the clock of the sandbox's
+// transition_at, which a retried pause compares it with.
 func (s *Store) InsertPauseSnapshot(ctx context.Context, sn *Snapshot) error {
-	_, err := s.db.Exec(ctx, `INSERT INTO snapshots (id, client, runtime, sandbox_id, kind, name, state, object_key, created_at, transition_at)
-		VALUES ($1,$2,$3,$4,'pause','', 'Creating', $5, $6, $6) ON CONFLICT (id) DO NOTHING`,
-		sn.ID, sn.Client, sn.Runtime, sn.SandboxID, sn.ObjectKey, sn.CreatedAt)
+	err := s.db.QueryRow(ctx, `INSERT INTO snapshots (id, client, runtime, sandbox_id, kind, name, state, object_key, created_at, transition_at)
+		VALUES ($1,$2,$3,$4,'pause','', 'Creating', $5, now(), now()) ON CONFLICT (id) DO NOTHING RETURNING created_at`,
+		sn.ID, sn.Client, sn.Runtime, sn.SandboxID, sn.ObjectKey).Scan(&sn.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
 	return err
 }
 

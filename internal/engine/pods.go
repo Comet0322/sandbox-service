@@ -491,9 +491,10 @@ func (e *Engine) reconcilePod(ctx context.Context, p *store.Pod) {
 				fail(f)
 				return
 			}
-			if kube.Ready(kp) {
-				if rt != nil && e.ex.Ping(ctx, e.serviceBase(rt, kp.Status.PodIP)) == nil &&
-					(!rt.InWorkload() || e.ex.Ping(ctx, e.clientBase(rt, kp.Status.PodIP)) == nil) {
+			if kube.Ready(kp) && rt != nil {
+				service, inWorkload := execdOf(rt, kp, kp.Status.PodIP)
+				if e.ex.Ping(ctx, service) == nil &&
+					(!inWorkload || e.ex.Ping(ctx, e.clientBase(rt, kp.Status.PodIP)) == nil) {
 					_ = e.st.PodReady(ctx, p.Name, kp.Status.PodIP)
 					e.health.started(p.Namespace)
 					e.health.started(p.Namespace + "/" + p.Runtime)

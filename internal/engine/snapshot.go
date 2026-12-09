@@ -86,12 +86,14 @@ echo "SNAPSHOT size=$size sha256=$sum"
 }
 
 // stopScript stops (SIGSTOP) every process that descends from STOP_ROOT
-// (default 1, execd as the container's init) except itself and its
-// ancestors, until none is left running. Stopped rather than killed: in
+// (default 1, execd as the container's init) except itself, its ancestors
+// and every execd (by executable, or by name where it cannot read it: a
+// template with shareProcessNamespace shows the service's own execd too),
+// until none is left running. Stopped rather than killed: in
 // workload mode execd ends the container when its entrypoint exits, and the
 // pod watch would delete the pod under the snapshot. A pause deletes the pod
-// afterwards, so nothing is continued. Shell builtins only, so the scan
-// forks nothing it would have to tell apart.
+// afterwards, so nothing is continued. Whatever it forks descends from
+// itself and is left alone.
 const stopScript = `root=${STOP_ROOT:-1}
 info() {
   IFS= read -r l 2>/dev/null < "/proc/$1/stat" || return 1
@@ -101,6 +103,10 @@ info() {
 keep=" 1 $$ "
 p=$$
 while info "$p" && [ "$pp" -gt 1 ]; do keep="$keep$pp "; p=$pp; done
+for d in /proc/[0-9]*; do
+  x=$(readlink "$d/exe" 2>/dev/null) || { IFS= read -r x 2>/dev/null < "$d/comm"; x=/$x; }
+  case $x in */execd) keep="$keep${d#/proc/} " ;; esac
+done
 round=0
 while :; do
   left=0
@@ -161,7 +167,7 @@ func (e *Engine) takeSnapshot(ctx context.Context, sb *store.Sandbox, rt *config
 	if err != nil {
 		return nil, fmt.Errorf("presign: %w", err)
 	}
-	res, err := e.ex.Run(ctx, e.serviceBase(rt, ip), e.keys.Execd(sb.ID, sb.Generation), snapshotScript(rt, strict),
+	res, err := e.ex.Run(ctx, e.serviceBase(rt, sb.Namespace, sb.Pod, ip), e.keys.Execd(sb.ID, sb.Generation), snapshotScript(rt, strict),
 		map[string]string{"SNAPSHOT_URL": url, "SNAPSHOT_DIR": rt.SnapshotMount}, snapshotTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("execd: %w", err)

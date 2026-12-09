@@ -71,7 +71,7 @@ clients:
 # to either (a rollback too: the old content with a new number). Control
 # stores a higher version in Postgres at start and every replica runs on the
 # newest stored one; the same number with other content stops the service.
-runtimes_version: 1
+runtimes_version: 2
 runtimes:
   # Multica tasks: the stock daemon in the pod; execd beside it only for
   # snapshots. The manager authenticates the daemon with the credential.

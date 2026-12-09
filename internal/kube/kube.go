@@ -157,6 +157,24 @@ func (c *Client) Get(ns, name string) *corev1.Pod {
 	return pd
 }
 
+// ExecdPorts reads how a pod was rendered: the port of its service execd
+// (the sidecar's execd-service port) and whether clients' execd runs in
+// another container (a port named execd there, workload mode). ok is false
+// when the pod has no service execd.
+func ExecdPorts(pd *corev1.Pod) (service int, inWorkload, ok bool) {
+	for _, c := range pd.Spec.Containers {
+		for _, p := range c.Ports {
+			switch {
+			case c.Name == config.ExecdContainer && p.Name == "execd-service":
+				service, ok = int(p.ContainerPort), true
+			case c.Name != config.ExecdContainer && p.Name == "execd":
+				inWorkload = true
+			}
+		}
+	}
+	return service, inWorkload, ok
+}
+
 // OnlyHolder reports whether pod name is, in the watch, a running pod of
 // the instance in ns with this IP, not being deleted, and whether no other
 // pod of the instance there has the IP. A dead pod's IP can be handed to a

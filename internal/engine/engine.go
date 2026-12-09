@@ -192,9 +192,24 @@ func (e *Engine) keepLease(ctx context.Context, id, lease string) (context.Conte
 
 func (e *Engine) runtime(name string) *config.Runtime { return e.rts.Get(name) }
 
-// serviceBase is the sidecar execd the service itself uses.
-func (e *Engine) serviceBase(rt *config.Runtime, ip string) string {
-	return "http://" + ip + ":" + strconv.Itoa(rt.ServicePort(rt.ExecdSpec.Port))
+// serviceBase is the sidecar execd the service itself uses in pod ns/name.
+func (e *Engine) serviceBase(rt *config.Runtime, ns, name, ip string) string {
+	base, _ := execdOf(rt, e.kc.Get(ns, name), ip)
+	return base
+}
+
+// execdOf is the service execd's base in pod kp and whether clients' execd
+// is in its workload container, as the pod was rendered: a pod outlives a
+// change of its runtime's execd mode. The runtime says when the pod is not
+// in the watch.
+func execdOf(rt *config.Runtime, kp *corev1.Pod, ip string) (string, bool) {
+	port, inWorkload := rt.ServicePort(rt.ExecdSpec.Port), rt.InWorkload()
+	if kp != nil {
+		if p, w, ok := kube.ExecdPorts(kp); ok {
+			port, inWorkload = p, w
+		}
+	}
+	return "http://" + ip + ":" + strconv.Itoa(port), inWorkload
 }
 
 // clientBase is the execd clients reach (in the workload container in
