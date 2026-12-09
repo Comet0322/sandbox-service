@@ -13,6 +13,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
+state=$root/deploy/dev/.state; [ "${KIND_CLUSTER:-sandbox-dev}" = sandbox-dev ] || state=$state-$KIND_CLUSTER
 oma=${OMA_REPO:?set OMA_REPO to an open-managed-agents checkout}
 pkg=$oma/packages/sandbox-adapter-opensandbox
 pids=()
@@ -30,7 +31,7 @@ forward svc/sandbox-gateway 18091:8081 & pids+=($!)
 for _ in $(seq 30); do curl -s -o /dev/null http://$api/v1/sandboxes && curl -s -o /dev/null http://127.0.0.1:18091/healthz && break; sleep 1; done
 cp "$here/files-only-pause.cert.test.ts" "$pkg/test/"
 export OMA_OPENSANDBOX_CERTIFICATION=1 OPENSANDBOX_DOMAIN=$api OPENSANDBOX_RUNTIME=kubernetes \
-	OPENSANDBOX_API_KEY=$(cat "$root/deploy/dev/.state/client-oma") SANDBOX_IMAGE=node:22-slim \
+	OPENSANDBOX_API_KEY=$(cat "$state/client-oma") SANDBOX_IMAGE=node:22-slim \
 	OPENSANDBOX_READY_TIMEOUT_MS=180000
 cd "$pkg"
 npx vitest run --config vitest.config.ts test/opensandbox-certification.e2e.test.ts test/files-only-pause.cert.test.ts \

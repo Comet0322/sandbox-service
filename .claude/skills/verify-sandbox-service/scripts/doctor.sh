@@ -5,7 +5,7 @@
 #   .claude/skills/verify-sandbox-service/scripts/doctor.sh
 set -uo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
-state=$root/deploy/dev/.state
+state=$root/deploy/dev/.state; [ "${KIND_CLUSTER:-sandbox-dev}" = sandbox-dev ] || state=$state-$KIND_CLUSTER
 cluster=${KIND_CLUSTER:-sandbox-dev}
 fail=0
 ok() { echo "ok   $*"; }

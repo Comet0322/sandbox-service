@@ -18,7 +18,8 @@ root=$(cd "$here/../.." && pwd)
 kind=${KIND:-kind}
 cluster=${KIND_CLUSTER:-sandbox-dev}
 svc=sandbox-system
-state=$here/.state
+# Secrets per cluster: .state for sandbox-dev, .state-<cluster> for another.
+state=$here/.state; [ "${KIND_CLUSTER:-sandbox-dev}" = sandbox-dev ] || state=$state-$KIND_CLUSTER
 mkdir -p "$state" && chmod 700 "$state"
 
 echo "== images"
