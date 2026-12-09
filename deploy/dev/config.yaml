@@ -11,6 +11,12 @@ object_store:
   access_key_file: /etc/sandbox-service-secrets/s3-access-key
   secret_key_file: /etc/sandbox-service-secrets/s3-secret-key
 execd: {image: sandbox-execd:dev, image_pull_policy: Never}
+# Every workload's HTTP(S)_PROXY. The proxy is not deployed yet (PR1c), so
+# everything in the cluster and its infra stays direct: loopback, Services
+# (names and the service CIDR), pods, and the object store.
+egress_proxy:
+  url: http://egress-proxy.sandbox-system.svc:3128
+  no_proxy: [localhost, 127.0.0.1, "::1", .svc, .cluster.local, 10.96.0.0/12, 10.244.0.0/16, minio.sandbox-system.svc]
 namespaces:
   # sbx-c has no RoleBinding: every create there is refused, so it shows as
   # unhealthy and placement skips it.
@@ -25,7 +31,7 @@ clients:
   resolver: {key_file: /etc/sandbox-service-secrets/client-resolver, resolver: true, resolve_runtimes: [generic, oma]}
 # Raise with every change to execd or runtimes (deploy/dev/up.sh rolls it out);
 # the service runs on the newest set stored in Postgres, not on this file.
-runtimes_version: 2
+runtimes_version: 3
 runtimes:
   generic:
     template: generic-pod.yaml
@@ -66,6 +72,9 @@ runtimes:
     execd: workload
     start: on_bind
     namespaces: [sbx-a, sbx-b]
+    # The manager listens on the kind network's gateway (up.sh puts it in
+    # multica-pod.yaml); docker gives that network an address in here.
+    no_proxy: [172.16.0.0/12]
     warm: 1
     max: 6
     start_timeout: 2m
