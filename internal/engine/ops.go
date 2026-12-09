@@ -242,7 +242,8 @@ func (e *Engine) bind(ctx context.Context, sb *store.Sandbox, p *store.Pod) erro
 
 // pause snapshots a running sandbox and deletes its pod. Every step may be
 // repeated by another replica after a crash: a ready snapshot taken since
-// the pause began is used as it is.
+// the pause began is used as it is, and once an attempt has inserted its
+// snapshot the pause completes or fails, never returns to Running.
 func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtime) error {
 	back := func(reason, msg string) error {
 		sb.State, sb.Reason, sb.Message = store.Running, reason, msg
@@ -255,17 +256,21 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		return e.st.SaveOp(ctx, sb, sb.Lease, true)
 	}
 	lostPod := func(msg string) error { return fail(ReasonPodLost, msg) }
-	if rt.Snapshot == nil {
-		return back(ReasonPauseFailed, "the runtime keeps no snapshot")
-	}
 	snaps, err := e.st.PauseSnapshotsOf(ctx, sb.ID)
 	if err != nil {
 		return err
 	}
-	for _, sn := range snaps {
-		if sn.State == store.SnapReady && !sn.CreatedAt.Before(sb.TransitionAt) {
-			return e.finishPause(ctx, sb, sn.ID, *sn.Size, 0)
-		}
+	ready, stopped := priorPause(snaps, sb.TransitionAt)
+	if ready != nil {
+		return e.finishPause(ctx, sb, ready.ID, *ready.Size, 0)
+	}
+	if stopped {
+		// An earlier attempt may have stopped its processes: it cannot go
+		// back to Running, and activity no longer cancels it.
+		back = func(_, msg string) error { return fail(ReasonPauseFailed, msg) }
+	}
+	if rt.Snapshot == nil {
+		return back(ReasonPauseFailed, "the runtime keeps no snapshot")
 	}
 	alive := func() (*store.Pod, error) {
 		if sb.Pod == "" {
@@ -290,7 +295,7 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 	if p == nil {
 		return lostPod("the pod was lost while pausing")
 	}
-	if e.activeSince(ctx, sb) {
+	if !stopped && e.activeSince(ctx, sb) {
 		return back(ReasonPauseAborted, "activity arrived while pausing")
 	}
 	snapID := fmt.Sprintf("pause-%s-%d-%s", sb.ID, sb.Generation, secret.RandomID(3))
@@ -320,6 +325,22 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		return err
 	}
 	return e.finishPause(ctx, sb, snapID, res.Size, res.Took)
+}
+
+// priorPause reads the pause snapshots of a pause that began at since:
+// one ready to use, or whether an earlier attempt inserted one, which it
+// does just before it stops the workload's processes.
+func priorPause(snaps []*store.Snapshot, since time.Time) (ready *store.Snapshot, stopped bool) {
+	for _, sn := range snaps {
+		if sn.CreatedAt.Before(since) {
+			continue
+		}
+		if sn.State == store.SnapReady {
+			return sn, true
+		}
+		stopped = true
+	}
+	return nil, stopped
 }
 
 // finishPause deletes the pod of a sandbox whose pause snapshot is ready.

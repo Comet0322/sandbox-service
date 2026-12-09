@@ -17,6 +17,7 @@ import (
 
 	"github.com/Comet0322/sandbox-service/internal/config"
 	"github.com/Comet0322/sandbox-service/internal/kube"
+	"github.com/Comet0322/sandbox-service/internal/store"
 )
 
 // objectServer is a stand-in object store: PUT stores, GET returns.
@@ -272,4 +273,37 @@ func must[T any](v T, err error) T {
 		panic(err)
 	}
 	return v
+}
+
+// TestPriorPause: a pause snapshot inserted since the pause began (just
+// before the stop) means an earlier attempt may have stopped the
+// workload; a ready one is used; those of earlier pauses do not count.
+func TestPriorPause(t *testing.T) {
+	since := time.Now()
+	size := int64(1)
+	old := &store.Snapshot{ID: "old", State: store.SnapReady, Size: &size, CreatedAt: since.Add(-time.Hour)}
+	creating := &store.Snapshot{ID: "c", State: store.SnapCreating, CreatedAt: since.Add(time.Second)}
+	failed := &store.Snapshot{ID: "f", State: store.SnapFailed, CreatedAt: since.Add(time.Second)}
+	ready := &store.Snapshot{ID: "r", State: store.SnapReady, Size: &size, CreatedAt: since.Add(2 * time.Second)}
+	for _, tc := range []struct {
+		name      string
+		snaps     []*store.Snapshot
+		wantReady string
+		stopped   bool
+	}{
+		{"none", nil, "", false},
+		{"an earlier pause's", []*store.Snapshot{old}, "", false},
+		{"a crashed attempt's", []*store.Snapshot{old, creating}, "", true},
+		{"a failed attempt's", []*store.Snapshot{failed}, "", true},
+		{"a ready one", []*store.Snapshot{creating, ready}, "r", true},
+	} {
+		r, stopped := priorPause(tc.snaps, since)
+		got := ""
+		if r != nil {
+			got = r.ID
+		}
+		if got != tc.wantReady || stopped != tc.stopped {
+			t.Errorf("%s: ready %q stopped %v, want %q %v", tc.name, got, stopped, tc.wantReady, tc.stopped)
+		}
+	}
 }
