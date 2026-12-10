@@ -48,7 +48,7 @@ gateway sc-gw/gateway:8080 (infra_egress): REACHED
 object store sc-store/store:9000: REACHED
 other cluster service sc-other/other:8080: BLOCKED
 gateway on another port :8081: BLOCKED
-Kubernetes API 10.96.0.1:443: BLOCKED
+Kubernetes API 10.96.0.1:443: BLOCKED (false: wget failed on the certificate, not the connection; it is reachable through the own-node exception, see kind-strict-full.md)
 internet 1.1.1.1:80: BLOCKED
 internet example.com:80: BLOCKED
 cluster DNS (nslookup kubernetes.default): ANSWERED

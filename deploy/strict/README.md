@@ -143,6 +143,11 @@ kubectl delete networkpolicy -n strict-sandboxes too-wide
   不會，新版（kind v0.24 起）會。不會執行的 CNI 上，這些 policy 存在但沒有效果，沙箱什麼都
   連得到，而且服務的檢查不會發現（它只讀 policy，不測連線）。部署後一定要跑上面的驗證。
   本機 `sandbox-dev` 的 kindnetd `v20250512-df8de77b` 有執行（見 evidence）。
+- **沙箱連得到自己所在 node 上的 Kubernetes API 和 kubelet。** NetworkPolicy 規定 pod 連到
+  自己所在 node 的流量一律放行，所以 API server 或 kubelet（:10250）跟沙箱在同一個 node 時擋不掉
+  （kind 實測：`docs/evidence/kind-strict-full.md`）。沙箱沒有 token，只能匿名存取，這條路也
+  通不到公司外面。叢集管理者要確認：API server 關掉匿名存取（`--anonymous-auth=false`）或只開
+  健康檢查，kubelet 不接受匿名請求（kubeadm 預設）；或用 Calico／Cilium 的 host 端規則擋掉。
 - **gateway 是唯一的出口。** 沙箱可以送任何東西給 gateway。gateway 必須驗證呼叫者，而且不能
   替沙箱去抓任意 URL（不能是開放的 proxy 或有 fetch 工具），否則它就是通往外面的路。
 - **入站只有 render.sh 的 policy 管。** 服務的檢查只看出站規則；有人加一條入站 policy 讓

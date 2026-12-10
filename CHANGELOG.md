@@ -24,6 +24,8 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+## [v0.5.1] - 2026-12-10
+
 A sandbox pod never connects to the object store, and no presigned URL
 reaches one: the service moves every snapshot byte itself, through execd.
 Strict sandboxes get no DNS either. Roll out with `Recreate`.
@@ -56,6 +58,9 @@ Strict sandboxes get no DNS either. Roll out with `Recreate`.
   `network_policy.object_store_*` are ignored; still accepted, so an older
   config loads.
 - The execd image no longer has curl.
+- Known: a sandbox still reaches the Kubernetes API and kubelet on its own
+  node (NetworkPolicy always allows pod-to-own-node traffic); see the strict
+  README.
 
 ### Pins
 
@@ -493,7 +498,8 @@ its decisions recorded and execd on the latest security fork.
   call (`test/sdk`).
 - OMA's OpenSandbox adapter at OMA `b51ca89` (`test/oma`).
 
-[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.5.1...HEAD
+[v0.5.1]: https://github.com/Comet0322/sandbox-service/compare/v0.5.0...v0.5.1
 [v0.5.0]: https://github.com/Comet0322/sandbox-service/compare/v0.4.0...v0.5.0
 [v0.4.0]: https://github.com/Comet0322/sandbox-service/compare/v0.3.0...v0.4.0
 [v0.3.0]: https://github.com/Comet0322/sandbox-service/compare/v0.2.0...v0.3.0
