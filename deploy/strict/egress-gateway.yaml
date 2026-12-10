@@ -1,4 +1,4 @@
-# The strict runtime's only egress besides DNS and the object store: the one
+# The strict runtime's only egress: the one
 # gateway the operator names (the company's model/LLM gateway). It is the
 # runtime's infra_egress in config.yaml and its RUNTIME_EGRESS file for
 # deploy/namespace/render.sh (strict=deploy/strict/egress-gateway.yaml).

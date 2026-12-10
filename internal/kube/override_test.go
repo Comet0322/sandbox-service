@@ -214,3 +214,43 @@ func TestExecdPorts(t *testing.T) {
 		}
 	}
 }
+
+// TestRenderRestoreFetchesNothing: the restore init container runs execd
+// on the service execd's port, with the bootstrap verifier only: no URL,
+// no credential, nothing it could fetch a snapshot with.
+func TestRenderRestoreFetchesNothing(t *testing.T) {
+	c := loadOverride(t, "    execd: sidecar\n")
+	keys, err := secret.New(c.Secrets.Master, c.Secrets.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pd := kube.New(fake.NewClientset(), c.Instance, nil, nil).Render(c, c.Runtimes["r1"], keys,
+		kube.PodSpec{Name: "p", Namespace: "a", Restore: true})
+	var restore *corev1.Container
+	for i := range pd.Spec.InitContainers {
+		if pd.Spec.InitContainers[i].Name == config.RestoreContainer {
+			restore = &pd.Spec.InitContainers[i]
+		}
+	}
+	if restore == nil {
+		t.Fatal("no restore init container")
+	}
+	if got := envNames(restore.Env); !slices.Equal(got, []string{"EXECD_ACCESS_TOKEN"}) {
+		t.Fatalf("restore env %v", got)
+	}
+	cmd := strings.Join(restore.Command, " ")
+	if !strings.Contains(cmd, "execd --init-auth --port 44772 &") || strings.Contains(cmd, "curl") || strings.Contains(cmd, "http") {
+		t.Fatalf("restore command %q", cmd)
+	}
+	if kube.RestoreRunning(pd) {
+		t.Fatal("running without a status")
+	}
+	pd.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: config.RestoreContainer,
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+	if !kube.RestoreRunning(pd) {
+		t.Fatal("a running restore container is not seen")
+	}
+	if p := renderOverride(t, c, nil); slices.ContainsFunc(p.Spec.InitContainers, func(c corev1.Container) bool { return c.Name == config.RestoreContainer }) {
+		t.Fatal("a restore container without a restore")
+	}
+}

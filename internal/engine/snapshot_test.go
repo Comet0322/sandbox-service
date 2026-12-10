@@ -1,16 +1,12 @@
 package engine
 
 import (
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -22,26 +18,15 @@ import (
 	"github.com/Comet0322/sandbox-service/internal/store"
 )
 
-// objectServer is a stand-in object store: PUT stores, GET returns.
-func objectServer(t *testing.T) (*httptest.Server, func() []byte) {
-	var mu sync.Mutex
-	var obj []byte
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		switch r.Method {
-		case http.MethodPut:
-			if r.ContentLength <= 0 {
-				http.Error(w, "Content-Length required", http.StatusLengthRequired)
-				return
-			}
-			obj, _ = io.ReadAll(r.Body)
-		case http.MethodGet:
-			_, _ = w.Write(obj)
-		}
-	}))
-	t.Cleanup(srv.Close)
-	return srv, func() []byte { mu.Lock(); defer mu.Unlock(); return obj }
+// staged is the archive a snapshot script's output names, as the service
+// downloads it.
+func staged(t *testing.T, out string) string {
+	t.Helper()
+	_, f, ok := strings.Cut(out, " file=")
+	if !ok {
+		t.Fatalf("no file in %q", out)
+	}
+	return strings.TrimSpace(f)
 }
 
 func write(t *testing.T, path, content string, mode os.FileMode) {
@@ -102,18 +87,18 @@ func TestSnapshotRoundTrip(t *testing.T) {
 		Include: []string{"workspaces", ".claude", ".cache", ".multica", "node_modules"},
 		Exclude: []string{".multica", ".claude/skills", "**/node_modules"},
 	}, MaxBytes: 10 << 20}
-	srv, got := objectServer(t)
-	out, errOut, err := run(t, snapshotScript(rt, false), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o")
+	out, errOut, err := run(t, snapshotScript(rt, false), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp)
 	if err != nil {
 		t.Fatalf("snapshot: %v\n%s\n%s", err, out, errOut)
 	}
-	if !strings.Contains(out, "SNAPSHOT size=") || len(got()) == 0 {
+	if !strings.Contains(out, "SNAPSHOT size=") {
 		t.Fatalf("no result: %q", out)
 	}
-	if left := files(t, tmp); len(left) != 0 {
-		t.Fatalf("staging left behind: %v", left)
+	// One staging directory, with the archive, until the service deletes it.
+	if left := files(t, tmp); len(left) != 3 || filepath.Dir(staged(t, out)) != filepath.Join(tmp, left[0]) {
+		t.Fatalf("staging %v", left)
 	}
-	out, errOut, err = run(t, kube.RestoreScript, "SNAPSHOT_DIR="+dst, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o")
+	out, errOut, err = run(t, kube.RestoreScript, "SNAPSHOT_DIR="+dst, "SNAPSHOT_FILE="+staged(t, out))
 	if err != nil {
 		t.Fatalf("restore: %v\n%s\n%s", err, out, errOut)
 	}
@@ -138,21 +123,26 @@ func TestSnapshotDotAndTooLarge(t *testing.T) {
 	src, tmp := t.TempDir(), t.TempDir()
 	write(t, filepath.Join(src, "a"), strings.Repeat("x", 4096), 0o600)
 	write(t, filepath.Join(src, ".hidden/b"), "b", 0o600)
-	srv, got := objectServer(t)
 	rt := &config.Runtime{Snapshot: &config.Snapshot{Include: []string{"."}}, MaxBytes: 10 << 20}
-	if out, e, err := run(t, snapshotScript(rt, false), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err != nil {
+	out, e, err := run(t, snapshotScript(rt, false), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp)
+	if err != nil {
 		t.Fatalf("%v %s %s", err, out, e)
 	}
 	cmd := exec.Command("/bin/sh", "-c", "zstd -dc | tar -tf -")
-	cmd.Stdin = strings.NewReader(string(got()))
+	cmd.Stdin = strings.NewReader(string(must(os.ReadFile(staged(t, out)))))
 	names, _ := cmd.Output()
 	if strings.Contains(string(names), "./\n") || !strings.Contains(string(names), ".hidden/b") || !strings.Contains(string(names), "a\n") {
 		t.Fatalf("archive lists %q", names)
 	}
 	rt.MaxBytes = 10
-	_, errOut, err := run(t, snapshotScript(rt, false), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o")
+	_ = os.RemoveAll(filepath.Dir(staged(t, out)))
+	_, errOut, err := run(t, snapshotScript(rt, false), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp)
 	if err == nil || !strings.Contains(errOut, "SNAPSHOT_TOO_LARGE") {
 		t.Fatalf("an oversized snapshot passed: %v %s", err, errOut)
+	}
+	// A failed snapshot deletes its own staging.
+	if left := files(t, tmp); len(left) != 0 {
+		t.Fatalf("staging left behind: %v", left)
 	}
 }
 
@@ -165,12 +155,12 @@ func TestSnapshotTopLevelOddNames(t *testing.T) {
 	write(t, filepath.Join(src, "--directory=.."), "x", 0o600)
 	write(t, filepath.Join(src, "keep"), "x", 0o600)
 	write(t, filepath.Join(src, "tmp/x"), "x", 0o600)
-	srv, _ := objectServer(t)
 	rt := &config.Runtime{Snapshot: &config.Snapshot{Include: []string{"."}, Exclude: []string{"tmp"}}, MaxBytes: 10 << 20}
-	if out, e, err := run(t, snapshotScript(rt, false), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err != nil {
+	out, e, err := run(t, snapshotScript(rt, false), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp)
+	if err != nil {
 		t.Fatalf("%v %s %s", err, out, e)
 	}
-	if out, e, err := run(t, kube.RestoreScript, "SNAPSHOT_DIR="+dst, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err != nil {
+	if out, e, err := run(t, kube.RestoreScript, "SNAPSHOT_DIR="+dst, "SNAPSHOT_FILE="+staged(t, out)); err != nil {
 		t.Fatalf("%v %s %s", err, out, e)
 	}
 	if g := strings.Join(files(t, dst), ","); g != "--directory=..,-C,keep" {
@@ -257,11 +247,11 @@ func TestPauseStopsWritersBeforeTar(t *testing.T) {
 	}
 
 	rt := &config.Runtime{Snapshot: &config.Snapshot{Include: []string{"w"}}, MaxBytes: 1 << 30}
-	srv, _ := objectServer(t)
-	if out, errOut, err := run(t, snapshotScript(rt, true), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err != nil {
+	out, errOut, err = run(t, snapshotScript(rt, true), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp)
+	if err != nil {
 		t.Fatalf("snapshot: %v\n%s\n%s", err, out, errOut)
 	}
-	if out, errOut, err := run(t, kube.RestoreScript, "SNAPSHOT_DIR="+dst, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err != nil {
+	if out, errOut, err := run(t, kube.RestoreScript, "SNAPSHOT_DIR="+dst, "SNAPSHOT_FILE="+staged(t, out)); err != nil {
 		t.Fatalf("restore: %v\n%s\n%s", err, out, errOut)
 	}
 	got, _ := os.ReadFile(filepath.Join(dst, "w/log"))
@@ -391,8 +381,7 @@ func TestFailedPauseContinuesTheWorkload(t *testing.T) {
 		t.Fatal("the writer still writes after the stop")
 	}
 	rt := &config.Runtime{Snapshot: &config.Snapshot{Include: []string{"w"}}, MaxBytes: 1}
-	srv, _ := objectServer(t)
-	if _, errOut, err := run(t, snapshotScript(rt, true), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp, "SNAPSHOT_URL="+srv.URL+"/o"); err == nil || !strings.Contains(errOut, "SNAPSHOT_TOO_LARGE") {
+	if _, errOut, err := run(t, snapshotScript(rt, true), "SNAPSHOT_DIR="+src, "SNAPSHOT_TMP="+tmp); err == nil || !strings.Contains(errOut, "SNAPSHOT_TOO_LARGE") {
 		t.Fatalf("the snapshot should fail above max_size: %v %s", err, errOut)
 	}
 	if out, errOut, err := run(t, continueScript, "STOP_PIDS="+strings.TrimSpace(pids)); err != nil || !strings.Contains(out, "CONTINUED") {

@@ -68,7 +68,7 @@ func namespaces(p networkingv1.NetworkPolicy) []string {
 
 func TestRuntimeEgress(t *testing.T) {
 	ex := "../examples/"
-	policies, err := render(t, "OBJECT_STORE_NAMESPACE=minio",
+	policies, err := render(t,
 		"RUNTIME_EGRESS=multica-clean="+ex+"egress-multica.yaml oma="+ex+"egress-oma.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -77,12 +77,12 @@ func TestRuntimeEgress(t *testing.T) {
 	if !ok || len(policies) != 3 {
 		t.Fatalf("policies: %v", keys(policies))
 	}
-	// The base policy selects every sandbox pod and reaches DNS, the
-	// object store and the egress proxy only.
+	// The base policy selects every sandbox pod and reaches DNS and the
+	// egress proxy only: never the object store.
 	if got := base.Spec.PodSelector.MatchLabels; len(got) != 1 || got["app.kubernetes.io/managed-by"] != "sandbox-service" {
 		t.Fatalf("base selector %v", got)
 	}
-	if got := strings.Join(namespaces(base), ","); got != "sandbox-system,minio" {
+	if got := strings.Join(namespaces(base), ","); got != "sandbox-system" {
 		t.Fatalf("base egress namespaces %q", got)
 	}
 	for runtime, want := range map[string]string{"multica-clean": "multica,ai-gateways", "oma": "oma,git-gateway"} {
@@ -128,6 +128,8 @@ func TestRuntimeEgressRefuses(t *testing.T) {
 		"extra egress": {"EXTRA_EGRESS_FILE=" + rules, "EXTRA_EGRESS_FILE is gone"},
 		"bad port":     {"PROXY_PORT=x", "is not a port"},
 		"bad proxy":    {"EGRESS_PROXY=off", "is not on or none"},
+		"bad dns":      {"DNS_EGRESS=off", "DNS_EGRESS 'off' is not on or none"},
+		"object store": {"OBJECT_STORE_NAMESPACE=minio", "OBJECT_STORE_* are gone"},
 		"port 0":       {"INGRESS_PORTS=0", "INGRESS_PORTS entry '0'"},
 		"big port":     {"INGRESS_PORTS=65536", "INGRESS_PORTS entry '65536'"},
 		"bad range":    {"INGRESS_PORTS=5000-4000", "INGRESS_PORTS entry '5000-4000'"},
@@ -182,7 +184,7 @@ func keys(m map[string]networkingv1.NetworkPolicy) []string {
 // infra_egress; the Role reads NetworkPolicies and writes none.
 func TestRenderedPassesTheCheck(t *testing.T) {
 	ex := "../examples/"
-	out, err := exec.Command("sh", "-c", "OBJECT_STORE_NAMESPACE=minio PROXY_PORT=3128 RUNTIME_EGRESS=oma="+ex+"egress-oma.yaml INSTANCE=prod sh render.sh sbx sandbox-system").Output()
+	out, err := exec.Command("sh", "-c", "PROXY_PORT=3128 RUNTIME_EGRESS=oma="+ex+"egress-oma.yaml INSTANCE=prod sh render.sh sbx sandbox-system").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +215,7 @@ func TestRenderedPassesTheCheck(t *testing.T) {
 	if err := yaml.UnmarshalStrict(raw, &infra); err != nil {
 		t.Fatal(err)
 	}
-	np := &config.NetworkPolicy{ServiceNamespace: "sandbox-system", ObjectStoreNamespace: "minio", ObjectStorePort: 9000, ProxyPort: 3128}
+	np := &config.NetworkPolicy{ServiceNamespace: "sandbox-system", ProxyPort: 3128}
 	pod := map[string]string{"app.kubernetes.io/managed-by": "sandbox-service", "sandbox-service/runtime": "oma", "sandbox-service/instance": "prod"}
 	if v := netpol.Violation(policies, pod, append(netpol.Base(np), infra...)); v != "" {
 		t.Fatalf("render.sh's own policies fail the check: %s", v)
@@ -225,19 +227,19 @@ func TestRenderedPassesTheCheck(t *testing.T) {
 }
 
 // TestStrictPassesTheCheck: deploy/strict's bundle (EGRESS_PROXY=none,
-// INGRESS_PORTS) reaches DNS, the object store and the gateway only, takes
+// DNS_EGRESS=none, INGRESS_PORTS) reaches the gateway only, takes
 // traffic from the service's pods on execd's port only, and is exactly what
 // the check allows without egress_proxy. The default bundle's proxy rule
 // fails that check.
 func TestStrictPassesTheCheck(t *testing.T) {
 	gw := "RUNTIME_EGRESS=strict=../strict/egress-gateway.yaml"
-	policies, err := render(t, "EGRESS_PROXY=none", "INGRESS_PORTS=44772", "OBJECT_STORE_CIDR=10.20.0.15/32", "INSTANCE=prod", gw)
+	policies, err := render(t, "EGRESS_PROXY=none", "DNS_EGRESS=none", "INGRESS_PORTS=44772", "INSTANCE=prod", gw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	base := policies["sandbox-service-sandboxes"]
-	if len(base.Spec.Egress) != 2 || len(namespaces(base)) != 0 { // DNS and the object store's CIDR: no proxy namespace
-		t.Fatalf("strict base egress %+v", base.Spec.Egress)
+	if base.Spec.Egress == nil || len(base.Spec.Egress) != 0 || !slices.Contains(base.Spec.PolicyTypes, networkingv1.PolicyTypeEgress) {
+		t.Fatalf("strict base egress %+v %v: want none at all", base.Spec.Egress, base.Spec.PolicyTypes)
 	}
 	if in := base.Spec.Ingress; len(in) != 1 || len(in[0].Ports) != 1 || in[0].Ports[0].Port.IntValue() != 44772 || in[0].Ports[0].EndPort != nil {
 		t.Fatalf("strict ingress %+v", in)
@@ -251,13 +253,13 @@ func TestStrictPassesTheCheck(t *testing.T) {
 	if err := yaml.UnmarshalStrict(raw, &infra); err != nil || len(infra) != 1 {
 		t.Fatalf("egress-gateway.yaml: one rule, got %d (%v)", len(infra), err)
 	}
-	np := &config.NetworkPolicy{ServiceNamespace: "sandbox-system", ObjectStoreCIDR: "10.20.0.15/32", ObjectStorePort: 9000}
+	np := &config.NetworkPolicy{ServiceNamespace: "sandbox-system"}
 	pod := map[string]string{"app.kubernetes.io/managed-by": "sandbox-service", "sandbox-service/runtime": "strict", "sandbox-service/instance": "prod"}
 	if v := netpol.Violation(list, pod, append(netpol.Base(np), infra...)); v != "" {
 		t.Fatalf("the strict bundle fails the strict check: %s", v)
 	}
 	// The default bundle (with the proxy) is wider than strict allows.
-	withProxy, err := render(t, "OBJECT_STORE_CIDR=10.20.0.15/32", "INSTANCE=prod", gw)
+	withProxy, err := render(t, "INSTANCE=prod", gw)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,7 +10,7 @@ import (
 	"github.com/Comet0322/sandbox-service/internal/config"
 )
 
-var np = &config.NetworkPolicy{ServiceNamespace: "sandbox-system", ObjectStoreNamespace: "minio", ObjectStorePort: 9000, ProxyPort: 3128}
+var np = &config.NetworkPolicy{ServiceNamespace: "sandbox-system", ProxyPort: 3128}
 
 // infra is a runtime's infra_egress: its control plane, and one address.
 const infra = `
@@ -49,11 +49,15 @@ func TestViolation(t *testing.T) {
   egress:
     - to: [{namespaceSelector: {}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
-    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: minio}}}]
-      ports: [{port: 9000, protocol: TCP}]
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: sandbox-system}}, podSelector: {matchLabels: {app.kubernetes.io/name: egress-proxy, app.kubernetes.io/part-of: sandbox-service}}}]
       ports: [{port: 3128, protocol: TCP}]
 `, false},
+		"render.sh's base policy without DNS": {`  podSelector: {matchLabels: {app.kubernetes.io/managed-by: sandbox-service}}
+  policyTypes: [Ingress, Egress]
+  ingress: [{from: [{podSelector: {}}]}]
+  egress: []
+`, false},
+		"the object store":                {rt + "  egress: [{to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: minio}}}], ports: [{port: 9000, protocol: TCP}]}]\n", true},
 		"equal infra rule":                {rt + "  egress: [{to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ctl}}, podSelector: {matchLabels: {app: manager}}}], ports: [{port: 8080, protocol: TCP}]}]\n", false},
 		"narrower rule":                   {rt + "  egress: [{to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ctl, tier: a}}, podSelector: {matchLabels: {app: manager, v: '2'}}}], ports: [{port: 8080}]}]\n", false},
 		"narrower ipBlock":                {rt + "  egress: [{to: [{ipBlock: {cidr: 172.18.0.2/32}}], ports: [{port: 443}]}]\n", false},
@@ -116,12 +120,12 @@ func TestViolationAnyPolicy(t *testing.T) {
 }
 
 // TestBaseWithoutProxy: without egress_proxy (ProxyPort 0) the base is DNS
-// and the object store only, so a rule to the proxy is a violation.
+// only, so a rule to the proxy is a violation.
 func TestBaseWithoutProxy(t *testing.T) {
 	strict := *np
 	strict.ProxyPort = 0
-	if got := len(Base(&strict)); got != 2 {
-		t.Fatalf("base rules %d, want DNS and the object store", got)
+	if got := len(Base(&strict)); got != 1 {
+		t.Fatalf("base rules %d, want DNS only", got)
 	}
 	toProxy := policy(t, `  podSelector: {}
   policyTypes: [Egress]

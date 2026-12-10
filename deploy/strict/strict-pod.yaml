@@ -13,8 +13,13 @@ spec:
   automountServiceAccountToken: false # no Kubernetes API token in the sandbox
   enableServiceLinks: false           # no *_SERVICE_HOST env naming cluster services
   terminationGracePeriodSeconds: 10
-  # The gateway by a fixed address, so the workload never needs DNS for it
-  # (PLACEHOLDER: the address in egress-gateway.yaml and the gateway's name).
+  # No DNS: the one nameserver is the pod's own loopback, where nothing
+  # listens, and render.sh (DNS_EGRESS=none) gives no route to kube-dns.
+  dnsPolicy: None
+  dnsConfig:
+    nameservers: [127.0.0.1]
+  # The gateway by a fixed address, its only name (PLACEHOLDER: the address
+  # in egress-gateway.yaml and the gateway's name).
   hostAliases:
     - ip: 10.30.0.10
       hostnames: [llm-gateway.example.internal]

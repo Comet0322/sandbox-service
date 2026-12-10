@@ -18,14 +18,12 @@ secrets:
   payload_key_file: /etc/sandbox-service-secrets/payload-key # 32+ random bytes; encrypts create env at rest
 
 object_store:
-  endpoint: minio.example.internal:9000   # PLACEHOLDER: as the service reaches it
-  presign_endpoint: ""                    # as sandbox pods reach it, when different
+  endpoint: minio.example.internal:9000   # PLACEHOLDER: only the service reaches it, never a sandbox pod
   secure: false                           # true for https
   bucket: sandbox-snapshots               # PLACEHOLDER; created when missing and the keys may
   prefix: ""
   access_key_file: /etc/sandbox-service-secrets/s3-access-key
   secret_key_file: /etc/sandbox-service-secrets/s3-secret-key
-  presign_ttl: 10m
 
 execd:
   image: registry.example.internal/sandbox-execd:v0.4.0 # PLACEHOLDER: built from Dockerfile.execd
@@ -38,16 +36,14 @@ execd:
 # runtime's no_proxy below.
 egress_proxy:
   url: http://egress-proxy.sandbox-system.svc:3128 # PLACEHOLDER namespace
-  no_proxy: [localhost, 127.0.0.1, "::1", .svc, .cluster.local, 10.96.0.0/12, minio.example.internal] # PLACEHOLDER ranges, object store
+  no_proxy: [localhost, 127.0.0.1, "::1", .svc, .cluster.local, 10.96.0.0/12] # PLACEHOLDER ranges
 
 # What deploy/namespace/render.sh was given for the namespaces below. The
 # service watches their NetworkPolicies: a runtime whose pods one lets reach
-# more than DNS, the object store, the proxy and the runtime's infra_egress
-# refuses creates (503) until the policy is gone.
+# more than DNS, the proxy and the runtime's infra_egress refuses creates
+# (503) until the policy is gone.
 network_policy:
   service_namespace: sandbox-system   # PLACEHOLDER: render.sh's SERVICE_NS
-  object_store_cidr: 10.20.0.15/32    # PLACEHOLDER: OBJECT_STORE_CIDR (or object_store_namespace)
-  object_store_port: 9000
 
 # Placement order: fill the first, then the next. Each needs the bundle from
 # deploy/namespace/render.sh.

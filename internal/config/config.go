@@ -39,7 +39,6 @@ const (
 	DefaultSnapshotRetain = 12 * time.Hour
 	DefaultSnapshotSize   = "2Gi"
 	DefaultStartFailures  = 3
-	DefaultPresignTTL     = 10 * time.Minute
 )
 
 // Duration is a time.Duration written as "90s", "10m" or "24h".
@@ -126,19 +125,21 @@ type Secrets struct {
 }
 
 type ObjectStore struct {
-	// Endpoint is host[:port] of the S3-compatible store as the service
-	// reaches it; PresignEndpoint, when set, is the one pods reach.
-	Endpoint        string   `json:"endpoint"`
+	// Endpoint is host[:port] of the S3-compatible store. Only the service
+	// reaches it: sandbox pods never do.
+	Endpoint      string `json:"endpoint"`
+	Secure        bool   `json:"secure"`
+	Region        string `json:"region"`
+	Bucket        string `json:"bucket"`
+	Prefix        string `json:"prefix"`
+	AccessKeyFile string `json:"access_key_file"`
+	SealedKeyFile string `json:"secret_key_file"`
+	AccessKey     string `json:"-"`
+	SealedKey     string `json:"-"`
+	// Ignored since v0.5.1 (pods no longer get presigned URLs); accepted so
+	// that an older config loads.
 	PresignEndpoint string   `json:"presign_endpoint"`
-	Secure          bool     `json:"secure"`
-	Region          string   `json:"region"`
-	Bucket          string   `json:"bucket"`
-	Prefix          string   `json:"prefix"`
-	AccessKeyFile   string   `json:"access_key_file"`
-	SealedKeyFile   string   `json:"secret_key_file"`
 	PresignTTL      Duration `json:"presign_ttl"`
-	AccessKey       string   `json:"-"`
-	SealedKey       string   `json:"-"`
 }
 
 // EgressProxy is the egress proxy the workload reaches the internet through.
@@ -173,14 +174,14 @@ func proxyPort(u *url.URL) (int32, error) {
 }
 
 // NetworkPolicy is render.sh's view of the network: every sandbox pod
-// reaches DNS (kube-dns, port 53), the object store and the egress proxy
-// (none without egress_proxy).
+// reaches at most DNS (kube-dns, port 53; none with DNS_EGRESS=none) and
+// the egress proxy (none without egress_proxy).
 type NetworkPolicy struct {
 	// ServiceNamespace is render.sh's second argument: the egress proxy's
 	// pods run there.
 	ServiceNamespace string `json:"service_namespace"`
-	// ObjectStoreNamespace, or ObjectStoreCIDR, and ObjectStorePort (default
-	// 9000): render.sh's OBJECT_STORE_* variables.
+	// Ignored since v0.5.1 (sandbox pods no longer reach the object store);
+	// accepted so that an older config loads.
 	ObjectStoreNamespace string `json:"object_store_namespace"`
 	ObjectStoreCIDR      string `json:"object_store_cidr"`
 	ObjectStorePort      int32  `json:"object_store_port"`
@@ -566,15 +567,6 @@ func (c *Config) load() error {
 		if np.ServiceNamespace == "" {
 			return errors.New("network_policy.service_namespace is required")
 		}
-		if (np.ObjectStoreNamespace == "") == (np.ObjectStoreCIDR == "") {
-			return errors.New("network_policy: one of object_store_namespace and object_store_cidr")
-		}
-		if np.ObjectStorePort == 0 {
-			np.ObjectStorePort = 9000
-		}
-		if np.ObjectStorePort < 1 || np.ObjectStorePort > 65535 {
-			return errors.New("network_policy.object_store_port: 1 to 65535")
-		}
 	}
 	dbURL, err := readSecret(c.path(c.Database.URLFile), "database.url_file")
 	if err != nil {
@@ -710,7 +702,6 @@ func (c *Config) loadObjectStore() error {
 	if o.Region == "" {
 		o.Region = "us-east-1"
 	}
-	o.PresignTTL.Duration = o.PresignTTL.or(DefaultPresignTTL)
 	ak, err := readSecret(c.path(o.AccessKeyFile), "object_store.access_key_file")
 	if err != nil {
 		return err

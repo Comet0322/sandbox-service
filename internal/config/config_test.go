@@ -316,7 +316,7 @@ func TestInfraEgressAndNetworkPolicy(t *testing.T) {
 	}
 	write("[]\n")
 	raw, _ := os.ReadFile(path)
-	np := "network_policy: {service_namespace: svc, object_store_namespace: svc}\n"
+	np := "network_policy: {service_namespace: svc}\n"
 	if err := os.WriteFile(path, []byte(np+string(raw)), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -331,13 +331,21 @@ func TestInfraEgressAndNetworkPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p := c.NetworkPolicy; p.ProxyPort != 3128 || p.ObjectStorePort != 9000 {
+	if p := c.NetworkPolicy; p.ProxyPort != 3128 {
 		t.Fatalf("network_policy %+v", p)
 	}
+	// An older config's object store keys still load, ignored.
+	old := "network_policy: {service_namespace: svc, object_store_namespace: svc, object_store_port: 9000}\n"
+	if err := os.WriteFile(path, []byte(proxy+old+string(raw)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatalf("an older network_policy: %v", err)
+	}
 	for bad, want := range map[string]string{
-		"egress_proxy: {url: http://proxy.svc:70000}\n" + np:                                                        "egress_proxy.url: port",
-		"egress_proxy: {url: http://proxy.svc:0}\n" + np:                                                            "egress_proxy.url: port",
-		proxy + "network_policy: {service_namespace: svc, object_store_namespace: svc, object_store_port: 70000}\n": "object_store_port",
+		"egress_proxy: {url: http://proxy.svc:70000}\n" + np: "egress_proxy.url: port",
+		"egress_proxy: {url: http://proxy.svc:0}\n" + np:     "egress_proxy.url: port",
+		proxy + "network_policy: {}\n":                       "service_namespace is required",
 	} {
 		if err := os.WriteFile(path, []byte(bad+string(raw)), 0o600); err != nil {
 			t.Fatal(err)

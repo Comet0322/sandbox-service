@@ -71,7 +71,7 @@ Scan both images before use, and again after bumping the commit
 The Multica namespaces (the example's `team-a-sandboxes`, `team-b-sandboxes`):
 
 ```bash
-OBJECT_STORE_CIDR=10.20.30.40/32 OBJECT_STORE_PORT=9000 INSTANCE=prod \
+INSTANCE=prod \
 RUNTIME_EGRESS="multica-clean=deploy/examples/egress-multica.yaml multica-pool=deploy/examples/egress-multica.yaml" \
   deploy/namespace/render.sh team-a-sandboxes sandbox-system | kubectl apply -f -
 ```
@@ -79,7 +79,7 @@ RUNTIME_EGRESS="multica-clean=deploy/examples/egress-multica.yaml multica-pool=d
 OMA's namespace (`team-b-oma-sandboxes`), with no model egress:
 
 ```bash
-OBJECT_STORE_CIDR=10.20.30.40/32 OBJECT_STORE_PORT=9000 INSTANCE=prod \
+INSTANCE=prod \
 RUNTIME_EGRESS="oma=deploy/examples/egress-oma.yaml" \
 SANDBOX_SERVICE_ACCOUNTS=oma-sandbox \
   deploy/namespace/render.sh team-b-oma-sandboxes sandbox-system | kubectl apply -f -
@@ -91,9 +91,11 @@ token and no permissions. They must exist before the service can create
 those pods.
 
 The bundle allows sandbox pods to receive traffic only from the service's
-pods, and to reach only DNS, the object store and the egress proxy (its pods
-in the service namespace, the second argument, on `PROXY_PORT`, default
-3128). `EGRESS_PROXY=none` leaves the proxy out, and `INGRESS_PORTS` (space
+pods, and to reach only DNS and the egress proxy (its pods in the service
+namespace, the second argument, on `PROXY_PORT`, default 3128). Never the
+object store: the service moves every snapshot byte itself, through execd.
+`EGRESS_PROXY=none` leaves the proxy out, `DNS_EGRESS=none` leaves DNS out,
+and `INGRESS_PORTS` (space
 separated ports or `lo-hi` ranges) limits the traffic received to those
 ports: the strict setup, `deploy/strict/README.md`. Each `runtime=file` pair of `RUNTIME_EGRESS` adds a NetworkPolicy that
 gives that runtime's pods, and only those (selected by their
@@ -105,9 +107,9 @@ what was rendered. No file opens the internet: that goes through the proxy.
 `INSTANCE` (the config's `instance`) narrows those policies to this
 deployment's pods; set it whenever another deployment shares the namespace.
 `EXTRA_EGRESS_FILE` is gone (render.sh refuses it): egress for every pod in
-a namespace is what the [egress check](#egress) refuses. Use
-`OBJECT_STORE_NAMESPACE` instead of the CIDR when the object store runs in
-the cluster. The Role also reads NetworkPolicies (`get`, `list`, `watch`).
+a namespace is what the [egress check](#egress) refuses. So are
+`OBJECT_STORE_NAMESPACE`, `OBJECT_STORE_CIDR` and `OBJECT_STORE_PORT`
+(v0.5.1). The Role also reads NetworkPolicies (`get`, `list`, `watch`).
 
 ### Required: OMA sandboxes never reach the model gateway
 
@@ -488,11 +490,11 @@ A sandbox reaches the internet only through the egress proxy
 **Inside the company, use the strict setup instead:
 [`deploy/strict/README.md`](../deploy/strict/README.md).** No egress proxy
 and no internet: a sandbox reaches one gateway the operator names (its
-runtime's `infra_egress`), cluster DNS and the object store (snapshots are
-uploaded and restored from the pod), and takes traffic only from the
-service's pods on execd's port. render.sh takes `EGRESS_PROXY=none` (no
-proxy rule) and `INGRESS_PORTS` (ingress on those ports only) for it, and
-`network_policy` works without `egress_proxy`.
+runtime's `infra_egress`, by a `hostAliases` address) and nothing else, no
+DNS and no object store, and takes traffic only from the service's pods on
+execd's port. render.sh takes `EGRESS_PROXY=none` (no proxy rule),
+`DNS_EGRESS=none` (no DNS rule) and `INGRESS_PORTS` (ingress on those ports
+only) for it, and `network_policy` works without `egress_proxy`.
 
 - **The proxy.** `egress_proxy.url` in `config.yaml`. Every workload gets
   `HTTP_PROXY`, `HTTPS_PROXY` (and lower case) with a token of its own pod.
@@ -500,27 +502,28 @@ proxy rule) and `INGRESS_PORTS` (ingress on those ports only) for it, and
   domains and refuses private and cluster addresses.
 - **NO_PROXY: infra stays direct.** `egress_proxy.no_proxy` and each
   runtime's `no_proxy` list what the workload reaches without the proxy:
-  the cluster's names and ranges, the object store, and every host of the
+  the cluster's names and ranges, and every host of the
   runtime's `infra_egress` (the manager, the OMA control plane, the git
   gateway, the model gateway). The callers' tokens (a Multica task's token,
   the manager's `SANDBOX_POD_TOKEN`, OMA's) go only to those hosts, so they
   never pass the proxy. A host missing from `no_proxy` goes to the proxy
   and is refused (403), never leaked.
-- **NetworkPolicies.** render.sh lets every sandbox pod reach DNS, the
-  object store and the proxy, plus its runtime's `infra_egress`. A direct
+- **NetworkPolicies.** render.sh lets every sandbox pod reach DNS and the
+  proxy, plus its runtime's `infra_egress`. A direct
   connection anywhere else fails. Tools that ignore `HTTPS_PROXY` fail
   closed.
 - **The check.** With `network_policy` in `config.yaml` (it repeats
-  render.sh's inputs: `service_namespace`, `object_store_namespace` or
-  `object_store_cidr`, `object_store_port`; without `egress_proxy` no pod may
-reach a proxy, as render.sh's `EGRESS_PROXY=none` renders), control
+  render.sh's input `service_namespace`; without `egress_proxy` no pod may
+  reach a proxy, as render.sh's `EGRESS_PROXY=none` renders; the
+  `object_store_*` keys of older configs are ignored), control
   watches every NetworkPolicy in its namespaces. NetworkPolicies add up per
   pod, so one policy is enough to widen a pod's egress. A runtime is
   **unhealthy** when any policy that selects its pods (its `podSelector`,
   `matchLabels` and `matchExpressions`, against the pods' labels, instance
   included; and `policyTypes` with Egress) has an egress rule that is not
-  within one allowed rule: DNS (kube-dns, port 53), the object store, the
-  proxy, or the runtime's `infra_egress`. A shape it cannot read (a named
+  within one allowed rule: DNS (kube-dns, port 53), the proxy, or the
+  runtime's `infra_egress`. Fewer rules are never a violation, so a
+  namespace rendered with `DNS_EGRESS=none` passes. A shape it cannot read (a named
   port, an unknown operator, a selector it cannot prove narrower) counts as
   wider. A runtime is also unhealthy while the NetworkPolicies of one of its
   namespaces cannot be listed (the Role lacks the rule).
@@ -531,11 +534,11 @@ reach a proxy, as render.sh's `EGRESS_PROXY=none` renders), control
   the watch on every request, so the runtime is healthy again within the
   watch delay (about a second) of the policy being deleted or fixed.
 
-**DNS is open.** Every pod queries cluster DNS, which forwards to the
-internet: a sandbox can leak data in DNS queries for a domain whose
-nameserver someone watches. It is not closed here; restrict DNS forwarding
+**DNS is open outside the strict setup.** A pod that may query cluster DNS
+can leak data in DNS queries for a domain whose nameserver someone watches
+(CoreDNS forwards them to the internet). The strict setup has no DNS
+(`DNS_EGRESS=none`, `dnsPolicy: None`); elsewhere, restrict DNS forwarding
 (a CoreDNS policy, an egress DNS filter) if that matters to you.
-`deploy/strict/README.md` lists the ways to do it.
 
 ## Image override
 
@@ -612,9 +615,7 @@ From `GET :9090/metrics` on the control pods:
 
 - Pause keeps files only, not memory or processes.
 - Resume always starts a new pod (cold): its time is scheduling, image pull,
-  snapshot download and the workload's start.
+  the snapshot's stream from the service into the restore container and the
+  workload's start.
 - Clients reach ports only through the gateway with a route token; there is
   no browser access yet.
-- The object store's presigned GET for a restore sits in the restore init
-  container's environment for its 10 minutes, readable by anyone who can
-  read pods in that namespace.

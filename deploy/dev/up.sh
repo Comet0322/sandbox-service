@@ -81,14 +81,15 @@ LLM
 gw=$(docker network inspect kind -f '{{range .IPAM.Config}}{{if .Gateway}}{{.Gateway}} {{end}}{{end}}' | tr ' ' '\n' | grep -m1 '\.')
 # Each runtime's infra, one file for render.sh (RUNTIME_EGRESS) and the
 # service (infra_egress, in the ConfigMap). Every sandbox pod also reaches
-# DNS, MinIO and the egress proxy; the internet only through the proxy.
+# DNS and the egress proxy (never MinIO: the service moves snapshots); the
+# internet only through the proxy.
 printf -- '- to: [{ipBlock: {cidr: %s/32}}]\n  ports: [{port: 8796, protocol: TCP}]\n- to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: sandbox-dev-llm}}}]\n  ports: [{port: 8080, protocol: TCP}]\n' "$gw" >"$here/egress-multica.yaml"
 printf -- '- to: [{ipBlock: {cidr: %s/32}}]\n  ports: [{port: 8792, protocol: TCP}]\n' "$gw" >"$here/egress-oma.yaml"
 for ns in sbx-a sbx-b; do
 	# The oma runtime's pods (sbx-b) run under their own service account.
 	SANDBOX_SERVICE_ACCOUNTS=$([ "$ns" = sbx-b ] && echo oma-sandbox || true) \
 	RUNTIME_EGRESS="multica=$here/egress-multica.yaml oma=$here/egress-oma.yaml" INSTANCE=dev \
-	OBJECT_STORE_NAMESPACE=$svc "$root/deploy/namespace/render.sh" "$ns" "$svc" | kubectl apply -f - >/dev/null
+	"$root/deploy/namespace/render.sh" "$ns" "$svc" | kubectl apply -f - >/dev/null
 done
 sed "s|MANAGER_HOST|$gw|" "$here/multica-pod.yaml.in" >"$here/multica-pod.yaml"
 

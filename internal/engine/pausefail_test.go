@@ -30,16 +30,61 @@ import (
 )
 
 // shellExecd is an execd that runs each command in a local shell, with
-// the snapshot volume at dir and the stop scoped to the processes under
-// root (never this machine's PID 1).
+// the snapshot volume at dir, the pod's /tmp at tmp, and the stop scoped to
+// the processes under root (never this machine's PID 1). It serves files
+// as execd's /files/download and /files/upload, and takes any bind.
 func shellExecd(t *testing.T, dir, tmp string, root int) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The restore container's files (kube.RestoreArchive, RestoreStatus)
+	// are in tmp; test directories are under /tmp too, and stay.
+	local := func(p string) string {
+		if rest, ok := strings.CutPrefix(p, "/tmp/restore."); ok {
+			return filepath.Join(tmp, "restore."+rest)
+		}
+		return p
+	}
 	srv := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/command" {
+		switch r.URL.Path {
+		case "/ping", "/internal/init":
+			return
+		case "/files/download":
+			http.ServeFile(w, r, local(r.URL.Query().Get("path")))
+			return
+		case "/files/upload":
+			mr, err := r.MultipartReader()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var meta struct{ Path string }
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				switch part.FormName() {
+				case "metadata":
+					_ = json.NewDecoder(part).Decode(&meta)
+				case "file":
+					f, err := os.Create(local(meta.Path))
+					if err == nil {
+						_, err = io.Copy(f, part)
+						_ = f.Close()
+					}
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+				}
+			}
+			return
+		case "/command":
+		default:
+			http.NotFound(w, r)
 			return
 		}
 		var req struct {
@@ -50,7 +95,7 @@ func shellExecd(t *testing.T, dir, tmp string, root int) int {
 		cmd := exec.Command("/bin/sh", "-c", req.Command)
 		cmd.Env = os.Environ()
 		for k, v := range req.Envs {
-			cmd.Env = append(cmd.Env, k+"="+v)
+			cmd.Env = append(cmd.Env, k+"="+local(v))
 		}
 		cmd.Env = append(cmd.Env, "SNAPSHOT_DIR="+dir, "SNAPSHOT_TMP="+tmp, "STOP_ROOT="+strconv.Itoa(root))
 		var out, errb strings.Builder
@@ -158,7 +203,7 @@ runtimes:
 		t.Fatal(err)
 	}
 	obj, err := objstore.New(objstore.Config{Endpoint: "127.0.0.1:9", Region: "us-east-1", Bucket: "snaps",
-		AccessKey: "a", SealedKey: "s", PresignTTL: time.Minute})
+		AccessKey: "a", SealedKey: "s"})
 	if err != nil {
 		t.Fatal(err)
 	}

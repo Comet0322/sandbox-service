@@ -7,6 +7,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"strconv"
@@ -34,6 +35,14 @@ const (
 	snapshotTimeout = 30 * time.Minute
 )
 
+// objects is the object store as the engine uses it (*objstore.Store).
+type objects interface {
+	Key(instance, sandbox, snapshot string) string
+	Put(ctx context.Context, key string, r io.Reader, size int64) error
+	Get(ctx context.Context, key string) (io.ReadCloser, int64, error)
+	Delete(ctx context.Context, key string) error
+}
+
 type Engine struct {
 	cfg   *config.Config
 	rts   *runtimes.Source
@@ -41,7 +50,7 @@ type Engine struct {
 	kc    *kube.Client
 	keys  *secret.Keys
 	ex    *execd.Client
-	obj   *objstore.Store
+	obj   objects
 	m     *metrics.Metrics
 	log   *slog.Logger
 	owner string

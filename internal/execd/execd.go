@@ -1,5 +1,5 @@
 // Package execd talks to OpenSandbox's execd in a sandbox pod: its health,
-// the per-allocation bind (/internal/init) and foreground commands.
+// the per-allocation bind (/internal/init), foreground commands and files.
 package execd
 
 import (
@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -118,6 +120,71 @@ func (c *Client) Run(ctx context.Context, base, ticket, command string, env map[
 		return nil, fmt.Errorf("execd /command: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	return ParseEvents(resp.Body)
+}
+
+// Download opens the file at path in the pod for reading, with its size.
+// The caller closes it.
+func (c *Client) Download(ctx context.Context, base, ticket, path string) (io.ReadCloser, int64, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/files/download?path="+url.QueryEscape(path), nil)
+	req.Header.Set(TicketHeader, ticket)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.StatusCode/100 != 2 {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusUnauthorized {
+			return nil, 0, ErrUnauthorized
+		}
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, 0, fmt.Errorf("execd /files/download: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return resp.Body, resp.ContentLength, nil
+}
+
+// Upload writes r to the file at path in the pod, with mode written in
+// octal digits as a decimal number (600 for 0600), streaming: the request is a multipart form execd's /files/upload
+// reads, a metadata part and the file.
+func (c *Client) Upload(ctx context.Context, base, ticket, path string, mode int, r io.Reader) error {
+	meta, _ := json.Marshal(map[string]any{"path": path, "mode": mode})
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	go func() {
+		err := func() error {
+			part, err := mw.CreateFormFile("metadata", "metadata")
+			if err != nil {
+				return err
+			}
+			if _, err := part.Write(meta); err != nil {
+				return err
+			}
+			if part, err = mw.CreateFormFile("file", "file"); err != nil {
+				return err
+			}
+			if _, err := io.Copy(part, r); err != nil {
+				return err
+			}
+			return mw.Close()
+		}()
+		pw.CloseWithError(err)
+	}()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/files/upload", pr)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set(TicketHeader, ticket)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		_ = pr.CloseWithError(err)
+		return err
+	}
+	defer resp.Body.Close()
+	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return ErrUnauthorized
+	case resp.StatusCode/100 != 2:
+		return fmt.Errorf("execd /files/upload: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return nil
 }
 
 type event struct {

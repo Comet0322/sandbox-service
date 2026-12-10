@@ -2,16 +2,24 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/Comet0322/sandbox-service/internal/config"
+	"github.com/Comet0322/sandbox-service/internal/execd"
+	"github.com/Comet0322/sandbox-service/internal/kube"
+	"github.com/Comet0322/sandbox-service/internal/secret"
 	"github.com/Comet0322/sandbox-service/internal/store"
 )
 
@@ -23,9 +31,10 @@ type snapResult struct {
 
 // snapshotScript archives the runtime's declared files. It lists top-level
 // entries rather than the volume's root (execd lab, rule 2), stages the
-// archive in a directory of its own under execd's /tmp so curl uploads it
-// with its length (rule 3) and two snapshots never share files, and refuses
-// an archive above max. Names travel NUL-separated and verbatim, so a file
+// archive in a directory of its own under execd's /tmp, for the service to
+// download through execd (two snapshots never share files), and refuses an
+// archive above max. It prints the archive's path; the service deletes its
+// directory after the download. On failure it deletes it itself. Names travel NUL-separated and verbatim, so a file
 // the workload names "--exclude=x" or with a newline stays a file name. The
 // configured paths reach the shell as quoted literals; config.checkRelPath
 // refuses quotes, $ and backslashes. A strict archive (a pause's, taken
@@ -80,8 +89,8 @@ if [ "$rc" -gt %d ]; then echo "tar failed with code $rc" >&2; exit "$rc"; fi
 size=$(stat -c %%s "$out")
 if [ "$size" -gt %d ]; then echo "SNAPSHOT_TOO_LARGE size=$size" >&2; exit 3; fi
 sum=$(sha256sum "$out" | cut -d' ' -f1)
-curl -sfS --retry 2 -T "$out" "$SNAPSHOT_URL"
-echo "SNAPSHOT size=$size sha256=$sum"
+trap - EXIT
+echo "SNAPSHOT size=$size sha256=$sum file=$out"
 `, skip, strings.Join(adds, "\n"), quiet, strings.Join(ex, " "), tarOK, rt.MaxBytes)
 }
 
@@ -181,18 +190,16 @@ func quoteAll(xs []string) []string {
 }
 
 // takeSnapshot archives a running sandbox's declared files to key; strict
-// as in snapshotScript.
+// as in snapshotScript. The pod never reaches the object store: the
+// service downloads the archive through execd and streams it there.
 func (e *Engine) takeSnapshot(ctx context.Context, sb *store.Sandbox, rt *config.Runtime, ip, key string, strict bool) (*snapResult, error) {
 	if rt.Snapshot == nil {
 		return nil, errors.New("the runtime keeps no snapshot")
 	}
 	start := time.Now()
-	url, err := e.obj.PutURL(ctx, key)
-	if err != nil {
-		return nil, fmt.Errorf("presign: %w", err)
-	}
-	res, err := e.ex.Run(ctx, e.serviceBase(rt, sb.Namespace, sb.Pod, ip), e.keys.Execd(sb.ID, sb.Generation), snapshotScript(rt, strict),
-		map[string]string{"SNAPSHOT_URL": url, "SNAPSHOT_DIR": rt.SnapshotMount}, snapshotTimeout)
+	base, ticket := e.serviceBase(rt, sb.Namespace, sb.Pod, ip), e.keys.Execd(sb.ID, sb.Generation)
+	res, err := e.ex.Run(ctx, base, ticket, snapshotScript(rt, strict),
+		map[string]string{"SNAPSHOT_DIR": rt.SnapshotMount}, snapshotTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("execd: %w", err)
 	}
@@ -203,7 +210,7 @@ func (e *Engine) takeSnapshot(ctx context.Context, sb *store.Sandbox, rt *config
 		}
 		return nil, fmt.Errorf("the snapshot command exited with %d: %s", res.ExitCode, lastLine(msg))
 	}
-	out := &snapResult{Took: time.Since(start)}
+	out, file := &snapResult{}, ""
 	for _, line := range strings.Split(res.Stdout, "\n") {
 		if !strings.HasPrefix(line, "SNAPSHOT ") {
 			continue
@@ -215,13 +222,124 @@ func (e *Engine) takeSnapshot(ctx context.Context, sb *store.Sandbox, rt *config
 				out.Size, _ = strconv.ParseInt(v, 10, 64)
 			case "sha256":
 				out.SHA256 = v
+			case "file":
+				file = v
 			}
 		}
 	}
-	if out.SHA256 == "" {
+	if out.SHA256 == "" || !strings.HasSuffix(file, "/snapshot.tar.zst") {
 		return nil, fmt.Errorf("the snapshot command gave no result: %s", lastLine(res.Stdout))
 	}
+	defer e.dropStaged(base, ticket, path.Dir(file))
+	if err := e.storeArchive(ctx, base, ticket, file, key, out.Size, out.SHA256); err != nil {
+		return nil, err
+	}
+	out.Took = time.Since(start)
 	return out, nil
+}
+
+// storeArchive streams the archive at file in the pod to key, checking it
+// is the size and sha256 the pod reported; an object that is not is
+// deleted.
+func (e *Engine) storeArchive(ctx context.Context, base, ticket, file, key string, size int64, sum string) error {
+	body, n, err := e.ex.Download(ctx, base, ticket, file)
+	if err != nil {
+		return fmt.Errorf("download the archive: %w", err)
+	}
+	defer body.Close()
+	if n != size {
+		return fmt.Errorf("execd serves %d bytes of an archive of %d", n, size)
+	}
+	h := sha256.New()
+	if err := e.obj.Put(ctx, key, io.TeeReader(body, h), size); err != nil {
+		return fmt.Errorf("store the archive: %w", err)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != sum {
+		_ = e.obj.Delete(ctx, key)
+		return fmt.Errorf("the archive stored has sha256 %s, the pod's %s", got, sum)
+	}
+	return nil
+}
+
+// restore unpacks the snapshot at key into pod kp's volume through its
+// restore init container's execd (the pod never reaches the object store),
+// then writes the container's RestoreStatus: "ok", or "failed", which fails
+// the pod, and the start replaces it as any pod that fails to start. status
+// is what an earlier call of this start decided ("" for none): it is only
+// written again. It returns the status, "" while execd does not answer.
+func (e *Engine) restore(ctx context.Context, sb *store.Sandbox, rt *config.Runtime, kp *corev1.Pod, key, sum, status string) string {
+	base, _ := execdOf(rt, kp, kp.Status.PodIP)
+	ticket := e.keys.Execd(sb.ID, sb.Generation)
+	if status == "" {
+		if e.ex.Ping(ctx, base) != nil {
+			return ""
+		}
+		status = "ok"
+		if err := e.unpack(ctx, sb, rt, base, ticket, kp.Name, key, sum); err != nil {
+			if ctx.Err() != nil {
+				return ""
+			}
+			e.log.Warn("restore failed", "sandbox", sb.ID, "pod", kp.Name, "error", err.Error())
+			status = "failed"
+		}
+	}
+	// Written again on a later call: the container may have missed it.
+	res, err := e.ex.Run(ctx, base, ticket, `printf %s "$S" > "$F.new" && mv "$F.new" "$F"`,
+		map[string]string{"S": status, "F": kube.RestoreStatus}, 20*time.Second)
+	if err == nil && res.ExitCode != 0 {
+		err = fmt.Errorf("exited with %d: %s", res.ExitCode, lastLine(res.Stderr))
+	}
+	if err != nil && ctx.Err() == nil {
+		// The container may have ended as it was written.
+		e.log.Debug("restore status not confirmed", "sandbox", sb.ID, "pod", kp.Name, "error", err.Error())
+	}
+	return status
+}
+
+// unpack binds the restore init container's execd for the sandbox, streams
+// the snapshot at key into it, checks its sha256 (sum, when known) and
+// unpacks it.
+func (e *Engine) unpack(ctx context.Context, sb *store.Sandbox, rt *config.Runtime, base, ticket, pod, key, sum string) error {
+	b := execd.Binding{SandboxID: sb.ID, Generation: uint64(sb.Generation), AccessTicketHash: secret.Hash(ticket)}
+	// Unauthorized: an earlier attempt bound it, with the same ticket.
+	if err := e.ex.Bind(ctx, base, e.keys.Bootstrap(pod), b); err != nil && !errors.Is(err, execd.ErrUnauthorized) {
+		return fmt.Errorf("bind: %w", err)
+	}
+	body, _, err := e.obj.Get(ctx, key)
+	if err != nil {
+		return fmt.Errorf("read the snapshot: %w", err)
+	}
+	defer body.Close()
+	h := sha256.New()
+	if err := e.ex.Upload(ctx, base, ticket, kube.RestoreArchive, 600, io.TeeReader(body, h)); err != nil {
+		return fmt.Errorf("upload the snapshot: %w", err)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); sum != "" && got != sum {
+		return fmt.Errorf("the snapshot read has sha256 %s, want %s", got, sum)
+	}
+	res, err := e.ex.Run(ctx, base, ticket, kube.RestoreScript,
+		map[string]string{"SNAPSHOT_FILE": kube.RestoreArchive, "SNAPSHOT_DIR": rt.SnapshotMount}, snapshotTimeout)
+	if err != nil {
+		return fmt.Errorf("execd: %w", err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("the restore command exited with %d: %s", res.ExitCode, lastLine(res.Stderr))
+	}
+	return nil
+}
+
+// dropStaged deletes a snapshot's staging directory in the pod, on a
+// context of its own: the snapshot's may be what ended.
+func (e *Engine) dropStaged(base, ticket, dir string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := e.ex.Run(ctx, base, ticket, `rm -rf "$SNAPSHOT_WORK"`, map[string]string{"SNAPSHOT_WORK": dir}, 20*time.Second)
+	if err == nil && res.ExitCode != 0 {
+		err = fmt.Errorf("exited with %d: %s", res.ExitCode, lastLine(res.Stderr))
+	}
+	if err != nil {
+		e.log.Warn("snapshot staging not deleted", "dir", dir, "error", err.Error())
+	}
 }
 
 func lastLine(s string) string {

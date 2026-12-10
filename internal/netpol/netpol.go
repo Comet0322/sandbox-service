@@ -1,5 +1,5 @@
 // Package netpol checks a namespace's NetworkPolicies against the egress a
-// runtime's pods may have: DNS, the object store, the egress proxy (Base)
+// runtime's pods may have: DNS, the egress proxy (Base)
 // and the runtime's infra_egress. NetworkPolicies add up per pod, so any one
 // policy that selects the pods and lets them reach more is a violation.
 // What it cannot read counts as reaching more.
@@ -25,15 +25,13 @@ var ProxyLabels = map[string]string{"app.kubernetes.io/name": "egress-proxy", "a
 
 const nsLabel = "kubernetes.io/metadata.name"
 
-// Base is the egress deploy/namespace/render.sh gives every sandbox pod:
-// DNS, the object store, and the egress proxy when there is one.
+// Base is the most egress deploy/namespace/render.sh gives every sandbox
+// pod: DNS (none with DNS_EGRESS=none: fewer rules are never a violation)
+// and the egress proxy when there is one. Never the object store: the
+// service moves snapshots itself.
 func Base(np *config.NetworkPolicy) []networkingv1.NetworkPolicyEgressRule {
 	inNS := func(ns string) *metav1.LabelSelector {
 		return &metav1.LabelSelector{MatchLabels: map[string]string{nsLabel: ns}}
-	}
-	store := networkingv1.NetworkPolicyPeer{NamespaceSelector: inNS(np.ObjectStoreNamespace)}
-	if np.ObjectStoreCIDR != "" {
-		store = networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: np.ObjectStoreCIDR}}
 	}
 	rules := []networkingv1.NetworkPolicyEgressRule{
 		{
@@ -41,7 +39,6 @@ func Base(np *config.NetworkPolicy) []networkingv1.NetworkPolicyEgressRule {
 				PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}}}},
 			Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolUDP, 53), port(corev1.ProtocolTCP, 53)},
 		},
-		{To: []networkingv1.NetworkPolicyPeer{store}, Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolTCP, np.ObjectStorePort)}},
 	}
 	if np.ProxyPort == 0 { // no egress_proxy: render.sh's EGRESS_PROXY=none
 		return rules
@@ -69,7 +66,7 @@ func Violation(policies []*networkingv1.NetworkPolicy, podLabels map[string]stri
 		}
 		for i, r := range p.Spec.Egress {
 			if !slices.ContainsFunc(allowed, func(a networkingv1.NetworkPolicyEgressRule) bool { return ruleWithin(r, a, p.Namespace) }) {
-				return fmt.Sprintf("%s/%s: egress rule %d reaches more than DNS, the object store, the egress proxy and the runtime's infra_egress",
+				return fmt.Sprintf("%s/%s: egress rule %d reaches more than DNS, the egress proxy and the runtime's infra_egress",
 					p.Namespace, p.Name, i+1)
 			}
 		}

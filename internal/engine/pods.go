@@ -212,12 +212,6 @@ func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string,
 			return nil, err
 		}
 	}
-	restoreURL := ""
-	if restoreKey != "" {
-		if restoreURL, err = e.obj.GetURL(ctx, restoreKey); err != nil {
-			return nil, err
-		}
-	}
 	skip := map[string]bool{}
 	for {
 		ns, err := e.place(rt, pods, skip)
@@ -229,7 +223,7 @@ func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string,
 		if err := e.st.InsertPod(ctx, p); err != nil {
 			return nil, err
 		}
-		pd := e.kc.Render(e.cfg, rt, e.keys, kube.PodSpec{Name: p.Name, Namespace: ns, RestoreURL: restoreURL, Override: override})
+		pd := e.kc.Render(e.cfg, rt, e.keys, kube.PodSpec{Name: p.Name, Namespace: ns, Restore: restoreKey != "", Override: override})
 		err = e.kc.Create(ctx, pd)
 		if err == nil {
 			e.audit("pod created", "pod", p.Name, "namespace", ns, "runtime", rt.Name, "sandbox", sandbox, "restore", restoreKey != "")

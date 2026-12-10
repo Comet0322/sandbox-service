@@ -13,19 +13,17 @@ secrets:
   master_key_file: /etc/sandbox-service-secrets/master-key
   payload_key_file: /etc/sandbox-service-secrets/payload-key
 
-# Sandbox pods upload their snapshot (curl in execd, a presigned PUT) and
-# download it on resume (the restore init container, a presigned GET), so
-# they reach the object store directly. Use the company's own store, never a
-# public endpoint (README: known limits).
+# Only the service reaches the object store: it downloads a snapshot from
+# the pod's execd and uploads it there, and streams it back into the
+# restore init container's execd on resume. Sandbox pods never get a URL to
+# it or a route to it.
 object_store:
   endpoint: minio.example.internal:9000   # PLACEHOLDER: as the service reaches it
-  presign_endpoint: ""                    # as sandbox pods reach it, when different
   secure: false
   bucket: sandbox-snapshots               # PLACEHOLDER
   prefix: ""
   access_key_file: /etc/sandbox-service-secrets/s3-access-key
   secret_key_file: /etc/sandbox-service-secrets/s3-secret-key
-  presign_ttl: 10m
 
 execd:
   image: registry.example.internal/sandbox-execd:v0.4.0 # PLACEHOLDER
@@ -34,14 +32,13 @@ execd:
 # No egress_proxy: no sandbox gets HTTP(S)_PROXY and none may reach a proxy.
 # There is no way to the internet.
 
-# What deploy/namespace/render.sh was given (with EGRESS_PROXY=none). Control
-# watches the namespaces' NetworkPolicies: a strict runtime whose pods any
-# policy lets reach more than DNS, the object store and its infra_egress
-# (the gateway) refuses creates and resumes (503 RUNTIME_UNHEALTHY).
+# What deploy/namespace/render.sh was given (with EGRESS_PROXY=none
+# DNS_EGRESS=none). Control watches the namespaces' NetworkPolicies: a
+# strict runtime whose pods any policy lets reach more than its infra_egress
+# (the gateway) and DNS refuses creates and resumes (503
+# RUNTIME_UNHEALTHY); render.sh gives them no DNS at all.
 network_policy:
   service_namespace: sandbox-system   # PLACEHOLDER: render.sh's SERVICE_NS
-  object_store_cidr: 10.20.0.15/32    # PLACEHOLDER: OBJECT_STORE_CIDR (or object_store_namespace)
-  object_store_port: 9000
 
 # Strict sandboxes get namespaces of their own: no other runtime's pods, and
 # no other NetworkPolicy than render.sh's.

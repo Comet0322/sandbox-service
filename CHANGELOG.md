@@ -24,6 +24,60 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+A sandbox pod never connects to the object store, and no presigned URL
+reaches one: the service moves every snapshot byte itself, through execd.
+Strict sandboxes get no DNS either. Roll out with `Recreate`.
+
+### Changed
+
+- **Snapshot:** the pod still archives into execd's `/tmp` (size limit,
+  sha256, a pause's strict tar), then the service downloads the archive
+  through execd's `/files/download` and streams it to the object store,
+  checking its size and sha256 on the way (a mismatched object is
+  deleted), and deletes the staged file. Nothing is held whole in memory.
+- **Restore:** the `restore` init container fetches nothing. It runs execd
+  on the service execd's port, with the bootstrap verifier only, and waits.
+  The service binds it, streams the object into it (`/files/upload`),
+  checks the sha256 against the snapshot's, unpacks it and writes a status
+  file that ends the container; a failed restore fails the pod, which the
+  resume replaces as before (up to 3 attempts, then the sandbox goes back
+  to `Paused`). execd's `/tmp` emptyDir limit is now `2 × max_size +
+  512Mi` (an upload is briefly held twice).
+- **Breaking (deployment):** `deploy/namespace/render.sh` no longer gives
+  sandbox pods a rule to the object store and refuses `OBJECT_STORE_*`.
+  It takes `DNS_EGRESS=none` to leave DNS out (with `EGRESS_PROXY=none`
+  too, `egress: []`). The `network_policy` check no longer allows the
+  object store; a namespace without DNS passes it.
+- `deploy/strict`: no DNS (`DNS_EGRESS=none`; the template sets
+  `dnsPolicy: None` with `127.0.0.1` as its only nameserver) and no object
+  store: a strict sandbox reaches only its gateway, by `hostAliases`. The
+  README's DNS and object store limits are gone.
+- `object_store.presign_endpoint`, `object_store.presign_ttl` and
+  `network_policy.object_store_*` are ignored; still accepted, so an older
+  config loads.
+- The execd image no longer has curl.
+
+### Pins
+
+- `OPENSANDBOX_COMMIT`: `2a87a12db283083b8a07a405c6f8ce3315f504de`
+  (unchanged).
+- Go: `go 1.26.10` (unchanged).
+
+### Deploying
+
+- No migration.
+- Deploy control and the new execd image together, then render each
+  sandbox namespace again (without `OBJECT_STORE_*`): the old rule to the
+  object store goes. A resume started by an old replica, after the old
+  rule is gone, cannot fetch its snapshot.
+
+### Rollout
+
+- **From v0.5.0 and earlier: `Recreate`.** An old replica restores through
+  a presigned URL, a new one through the restore container's execd: a
+  resume that moves between them waits for a restore that never comes
+  until the pod's start timeout.
+
 ## [v0.5.0] - 2026-12-10
 
 A pause stops the sandbox's processes before its snapshot, so the snapshot

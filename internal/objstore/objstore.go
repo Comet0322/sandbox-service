@@ -1,60 +1,44 @@
-// Package objstore holds snapshots in an S3-compatible store. Pods never get
-// its keys: they upload and download through short-lived presigned URLs for
-// one object.
+// Package objstore holds snapshots in an S3-compatible store. Only the
+// service reaches it: sandbox pods never get its keys, a URL to it, or a
+// route to it; the service moves every snapshot byte itself.
 package objstore
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
-	"time"
+	"io"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
 type Store struct {
-	api     *minio.Client
-	presign *minio.Client
-	bucket  string
-	prefix  string
-	ttl     time.Duration
+	api    *minio.Client
+	bucket string
+	prefix string
 }
 
 type Config struct {
-	Endpoint        string
-	PresignEndpoint string
-	Secure          bool
-	Region          string
-	Bucket          string
-	Prefix          string
-	AccessKey       string
-	SealedKey       string
-	PresignTTL      time.Duration
+	Endpoint  string
+	Secure    bool
+	Region    string
+	Bucket    string
+	Prefix    string
+	AccessKey string
+	SealedKey string
 }
 
 func New(c Config) (*Store, error) {
-	mk := func(endpoint string) (*minio.Client, error) {
-		return minio.New(endpoint, &minio.Options{
-			Creds:  credentials.NewStaticV4(c.AccessKey, c.SealedKey, ""),
-			Secure: c.Secure,
-			Region: c.Region,
-		})
-	}
-	api, err := mk(c.Endpoint)
+	api, err := minio.New(c.Endpoint, &minio.Options{
+		Creds:  credentials.NewStaticV4(c.AccessKey, c.SealedKey, ""),
+		Secure: c.Secure,
+		Region: c.Region,
+	})
 	if err != nil {
 		return nil, err
 	}
-	pe := c.PresignEndpoint
-	if pe == "" {
-		pe = c.Endpoint
-	}
-	presign, err := mk(pe)
-	if err != nil {
-		return nil, err
-	}
-	return &Store{api: api, presign: presign, bucket: c.Bucket, prefix: c.Prefix, ttl: c.PresignTTL}, nil
+	return &Store{api: api, bucket: c.Bucket, prefix: c.Prefix}, nil
 }
 
 // Check makes sure the bucket exists, creating it when the keys may.
@@ -77,22 +61,29 @@ func (s *Store) Key(instance, sandbox, snapshot string) string {
 	return s.prefix + instance + "/" + sandbox + "/" + snapshot + ".tar.zst"
 }
 
-// PutURL is a presigned PUT for key.
-func (s *Store) PutURL(ctx context.Context, key string) (string, error) {
-	u, err := s.presign.PresignedPutObject(ctx, s.bucket, key, s.ttl)
-	if err != nil {
-		return "", err
-	}
-	return u.String(), nil
+// Put streams size bytes of r to key, in parts: it never holds the whole
+// object in memory.
+func (s *Store) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	_, err := s.api.PutObject(ctx, s.bucket, key, r, size, minio.PutObjectOptions{
+		ContentType: "application/zstd", PartSize: 16 << 20})
+	return err
 }
 
-// GetURL is a presigned GET for key.
-func (s *Store) GetURL(ctx context.Context, key string) (string, error) {
-	u, err := s.presign.PresignedGetObject(ctx, s.bucket, key, s.ttl, url.Values{})
+// Get opens key for reading, with its size, or ErrMissing.
+func (s *Store) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	o, err := s.api.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return "", err
+		return nil, 0, err
 	}
-	return u.String(), nil
+	info, err := o.Stat()
+	if err != nil {
+		_ = o.Close()
+		if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+			return nil, 0, ErrMissing
+		}
+		return nil, 0, err
+	}
+	return o, info.Size, nil
 }
 
 // Stat returns an object's size, or ErrMissing.

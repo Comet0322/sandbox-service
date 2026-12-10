@@ -65,7 +65,9 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		// A previous attempt chose a pod: carry on with it.
 		gen = sb.Generation
 	}
-	restoreKey := ""
+	// restored is the restore status written into restoredPod's restore
+	// container (Engine.restore); a pod that replaces it starts again.
+	restoreKey, restoreSum, restored, restoredPod := "", "", "", ""
 	if sb.RestoreSnapshot != "" {
 		sn, err := e.st.GetSnapshot(ctx, sb.RestoreSnapshot, "")
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -74,7 +76,7 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		if err != nil || sn.State != store.SnapReady {
 			return e.giveUp(ctx, sb, resume, ReasonRestoreFailed, "the snapshot to restore is not available")
 		}
-		restoreKey = sn.ObjectKey
+		restoreKey, restoreSum = sn.ObjectKey, sn.SHA256
 	}
 	var override *kube.Workload
 	if sb.Image != nil {
@@ -144,6 +146,12 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 			return err
 		}
 		if p.IP == "" || p.Phase == store.PodStarting {
+			if kp := e.kc.Get(p.Namespace, p.Name); restoreKey != "" && kp != nil && kp.Status.PodIP != "" && kube.RestoreRunning(kp) {
+				if restoredPod != p.Name {
+					restored, restoredPod = "", p.Name
+				}
+				restored = e.restore(ctx, sb, rt, kp, restoreKey, restoreSum, restored)
+			}
 			if err := sleep(ctx, 500*time.Millisecond); err != nil {
 				return err
 			}

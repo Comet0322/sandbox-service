@@ -114,9 +114,9 @@ func run(cfgPath, role, apiAddr, gwAddr, adminAddr string, log *slog.Logger) err
 
 	var servers []*http.Server
 	if control {
-		obj, err := objstore.New(objstore.Config{Endpoint: cfg.ObjectStore.Endpoint, PresignEndpoint: cfg.ObjectStore.PresignEndpoint,
+		obj, err := objstore.New(objstore.Config{Endpoint: cfg.ObjectStore.Endpoint,
 			Secure: cfg.ObjectStore.Secure, Region: cfg.ObjectStore.Region, Bucket: cfg.ObjectStore.Bucket, Prefix: cfg.ObjectStore.Prefix,
-			AccessKey: cfg.ObjectStore.AccessKey, SealedKey: cfg.ObjectStore.SealedKey, PresignTTL: cfg.ObjectStore.PresignTTL.Duration})
+			AccessKey: cfg.ObjectStore.AccessKey, SealedKey: cfg.ObjectStore.SealedKey})
 		if err != nil {
 			return err
 		}

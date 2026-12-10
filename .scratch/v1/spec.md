@@ -85,7 +85,7 @@ The runtime's template describes only the workload. The service adds:
 | Name, labels `app.kubernetes.io/managed-by=sandbox-service`, `sandbox-service/instance`, `sandbox-service/runtime`, `sandbox-service/template` | Watch, placement, NetworkPolicy selection. Which sandbox a pod serves is in Postgres only (the service has no `patch` on pods). No caller metadata goes on the pod: anyone who can read pods in a shared namespace would see it. |
 | `restartPolicy: Never`, owner reference to the namespace's anchor Deployment | As in sandbox-manager (issue 07 there) |
 | Container `execd`: the pinned execd image, `--init-auth`, `EXECD_ACCESS_TOKEN=sha256:<sha256(bootstrap token)>`, the snapshot volume and its own `/tmp` emptyDir sized for one snapshot | Snapshot, exec, files, proxy. Lab rule 1: without the verifier, anyone reaching port 44772 runs commands before the first bind. |
-| Init container `restore` (resumed incarnations only): download the snapshot with a presigned GET and unpack it | Cold restore |
+| Init container `restore` (resumed incarnations only): runs execd, through which the service streams the snapshot in and unpacks it; it fetches nothing | Cold restore |
 | The runtime's **credential**, when declared: a per-incarnation random value in the named env var of the named container | A value the workload uses to prove itself to its caller (the Multica daemon's pod token). Returned to the client once. |
 
 The service refuses a template, at startup, that sets `hostNetwork`, `hostPID`, `hostIPC`, `hostPath` volumes, `privileged`, added capabilities, `automountServiceAccountToken: true`, or a container named `execd` or `restore`, or whose snapshot volume is not an emptyDir mounted in the workload container. Admission then checks the rest (`restricted`).
@@ -193,7 +193,7 @@ The same archive as a pause's step 1 and 2 below, while the sandbox keeps runnin
 
 ### Pause
 
-1. `Pausing`. Stop (`SIGSTOP`) every process execd's PID namespace holds but the execds (a template's `shareProcessNamespace` shows the service's own), through the execd clients use (the workload container's in workload mode, the sidecar's in sidecar mode, where the template's own container stays out of reach), so nothing writes while tar runs; tar's "file changed" (exit 1) then fails the pause. Stopped, not killed: in workload mode execd ends the container when its entrypoint exits. Snapshot through execd: list the included top-level entries minus the excluded ones (lab rule 2: never the volume root), `tar --zstd` into execd's `/tmp`, refuse above `max_size`, `PUT` it to a presigned URL with its `Content-Length` (lab rule 3).
+1. `Pausing`. Stop (`SIGSTOP`) every process execd's PID namespace holds but the execds (a template's `shareProcessNamespace` shows the service's own), through the execd clients use (the workload container's in workload mode, the sidecar's in sidecar mode, where the template's own container stays out of reach), so nothing writes while tar runs; tar's "file changed" (exit 1) then fails the pause. Stopped, not killed: in workload mode execd ends the container when its entrypoint exits. Snapshot through execd: list the included top-level entries minus the excluded ones (lab rule 2: never the volume root), `tar --zstd` into execd's `/tmp`, refuse above `max_size`; the service downloads it through execd's file API and streams it to MinIO, checking its size and sha256, then deletes the staged file. The pod never reaches MinIO (v0.5.1; before, it `PUT` to a presigned URL).
 2. Record the snapshot (object key, size, digest, generation).
 3. Delete the pod. `Paused`.
 
@@ -201,7 +201,7 @@ A failure before the stop leaves the sandbox `Running` with the reason (as OpenS
 
 ### Resume
 
-1. `Resuming`. Create a pod (never a warm one) whose `restore` init container fetches the snapshot with a presigned GET (10 minutes) and unpacks it with `--no-overwrite-dir`.
+1. `Resuming`. Create a pod (never a warm one) whose `restore` init container runs execd on the service port and waits. The service binds it (bootstrap token, this incarnation's ticket), streams the object from MinIO into it (execd's upload), checks its sha256, unpacks it with `--no-overwrite-dir`, and writes a status file that ends the container: `ok`, or `failed`, which fails the pod as any pod that fails to start.
 2. Bind as in create, generation + 1. `Running`.
 
 A restore that fails leaves the sandbox `Paused` with the reason; resume may be retried. Endpoints must be resolved again after a resume (the pod changed).
@@ -239,11 +239,9 @@ Follows OSEP-0024 and OSEP-0009, for pods.
 | Bootstrap token of a pod | derived: HMAC(master, "bootstrap", pod name); the pod only has its SHA-256 | lab: binds once, then stops working |
 | execd token of an incarnation | derived: HMAC(master, "execd", sandbox ID, generation); execd only has its hash | the gateway and control compute it, never store it |
 | Credential of an incarnation | the workload (env) and the client (create or resume response); the service keeps nothing | derived: HMAC(master, "credential", pod name), so any replica can return it when it binds a warm pod or finishes a resume |
-| MinIO keys | control only | presigned URLs: PUT for execd at pause, GET for `restore` at resume, both short-lived and for one object |
+| MinIO keys | control only | no URL or route to MinIO reaches a pod: control moves every snapshot byte through execd |
 | Snapshot objects | MinIO bucket, keys `<instance>/<sandbox-id>/<snapshot-id>.tar.zst` | server-side encryption if MinIO offers it; a bucket lifecycle rule (14 days) as a backstop to the service's deletion |
 | A create's `env` | Postgres, encrypted with the payload key | bound again after each resume; deleted with the sandbox |
-
-The presigned GET sits in the `restore` init container's environment, readable by anyone who can read pods in that namespace for its 10 minutes. Accepted for v1; the alternative is fetching through the gateway with the bootstrap token.
 
 ## Placement across namespaces
 
@@ -266,7 +264,7 @@ As sandbox-manager issues 06 and 07, moved here:
 
 Rendered from the runtime configuration by the deployment tooling (the service has no rights on these objects):
 
-- **NetworkPolicy** per namespace: sandbox pods accept ingress only from gateway and control pods (execd's port, the runtime's ports); egress to DNS, MinIO, and what each runtime declares (the manager for Multica pods, git MCP, LLM gateway).
+- **NetworkPolicy** per namespace: sandbox pods accept ingress only from gateway and control pods (execd's port, the runtime's ports); egress to DNS (none in the strict setup) and what each runtime declares, never MinIO (the manager for Multica pods, git MCP, LLM gateway).
 - **Istio** per namespace: a `Sidecar` with `outboundTrafficPolicy: REGISTRY_ONLY`, and a `ServiceEntry` per external host a runtime may reach. Under `restricted`, the mesh must use the Istio CNI plugin (`istio-init` needs `NET_ADMIN`); to confirm with the platform team.
 - The control API and the gateway are reachable from the callers' namespaces only.
 
@@ -274,7 +272,7 @@ Rendered from the runtime configuration by the deployment tooling (the service h
 
 - Metrics: sandboxes by runtime and state; warm pods ready and wanted; namespace health; create, pause and resume durations by stage (accepted, scheduled, running, execd ready; for resume also image cached or not, and snapshot size); snapshot size and duration; pause failures by reason; wake requests parked, served and rejected.
 - Audit log (JSONL): every Kubernetes action and state transition with sandbox, generation, client, reason.
-- Logs never contain tokens, credentials or presigned URLs.
+- Logs never contain tokens or credentials.
 
 ## Deployment
 

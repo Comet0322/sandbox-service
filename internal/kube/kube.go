@@ -268,9 +268,9 @@ func (c *Client) Delete(ctx context.Context, ns, name string) error {
 type PodSpec struct {
 	Name      string
 	Namespace string
-	// RestoreURL, when set, is a presigned GET of the snapshot the restore
-	// init container unpacks before the workload starts.
-	RestoreURL string
+	// Restore adds the restore init container: the service unpacks a
+	// snapshot through it before the workload starts.
+	Restore bool
 	// Override, when set, replaces the template's workload container with
 	// one of the sandbox's own.
 	Override *Workload
@@ -343,7 +343,9 @@ func (c *Client) Render(cfg *config.Config, rt *config.Runtime, keys *secret.Key
 
 	tmpSize := resource.MustParse("64Mi")
 	if rt.Snapshot != nil {
-		tmpSize = *resource.NewQuantity(rt.MaxBytes+512<<20, resource.BinarySI)
+		// A snapshot is staged here whole; a restore's upload holds it
+		// twice for a moment (execd's multipart buffer and the file).
+		tmpSize = *resource.NewQuantity(2*rt.MaxBytes+512<<20, resource.BinarySI)
 	}
 	s.Volumes = append(s.Volumes, corev1.Volume{Name: config.ExecdTmpVolume,
 		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: &tmpSize}}})
@@ -373,16 +375,13 @@ func (c *Client) Render(cfg *config.Config, rt *config.Runtime, keys *secret.Key
 		SecurityContext: sc,
 		VolumeMounts:    mounts,
 	})
-	if ps.RestoreURL != "" && rt.Snapshot != nil {
+	if ps.Restore && rt.Snapshot != nil {
 		s.InitContainers = append(s.InitContainers, corev1.Container{
 			Name:            config.RestoreContainer,
 			Image:           rt.ExecdSpec.Image,
 			ImagePullPolicy: corev1.PullPolicy(rt.ExecdSpec.ImagePullPolicy),
-			Command:         []string{"/bin/sh", "-c", RestoreScript},
-			Env: []corev1.EnvVar{
-				{Name: "SNAPSHOT_URL", Value: ps.RestoreURL},
-				{Name: "SNAPSHOT_DIR", Value: rt.SnapshotMount},
-			},
+			Command:         []string{"/bin/sh", "-c", restoreInit(int(port))},
+			Env:             []corev1.EnvVar{verifier},
 			Resources: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m"), corev1.ResourceMemory: resource.MustParse("64Mi")},
 				Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
@@ -415,16 +414,47 @@ func withProxyEnv(env []corev1.EnvVar, rt *config.Runtime, ticket string) []core
 	return env
 }
 
-// restoreScript unpacks the snapshot into the volume. --no-overwrite-dir
-// leaves the volume's root alone: it belongs to root, and a non-root user
-// cannot change it (execd lab, rule 2).
-// RestoreScript is exported for tests.
-const RestoreScript = `set -eu
-f=${SNAPSHOT_TMP:-/tmp}/snapshot.tar.zst
-curl -sfS --retry 3 -o "$f" "$SNAPSHOT_URL"
-tar --zstd --no-overwrite-dir -xpf "$f" -C "$SNAPSHOT_DIR"
-rm -f "$f"
+// RestoreArchive is where the service uploads the snapshot it restores, in
+// the restore init container; RestoreStatus is the file it writes there
+// when it is done: "ok", or "failed".
+const (
+	RestoreArchive = "/tmp/restore.tar.zst"
+	RestoreStatus  = "/tmp/restore.status"
+)
+
+// restoreInit is the restore init container's command. It fetches
+// nothing: it runs execd on the service execd's port, through which the
+// service (which binds it as it binds the sidecar's) uploads the snapshot
+// and runs RestoreScript, and ends when the service writes RestoreStatus,
+// failing the pod unless that says ok. The pause before ending lets execd
+// answer the command that wrote it.
+func restoreInit(port int) string {
+	return `/usr/local/bin/execd --init-auth --port ` + strconv.Itoa(port) + ` &
+while [ ! -s ` + RestoreStatus + ` ]; do sleep 1; done
+sleep 1
+kill $! 2>/dev/null
+[ "$(cat ` + RestoreStatus + `)" = ok ] || { echo "the restore failed" >&2; exit 1; }
 echo restored`
+}
+
+// RestoreScript unpacks the uploaded snapshot, SNAPSHOT_FILE, into the
+// volume. --no-overwrite-dir leaves the volume's root alone: it belongs to
+// root, and a non-root user cannot change it (execd lab, rule 2).
+const RestoreScript = `set -eu
+tar --zstd --no-overwrite-dir -xpf "$SNAPSHOT_FILE" -C "$SNAPSHOT_DIR"
+rm -f "$SNAPSHOT_FILE"
+echo restored`
+
+// RestoreRunning reports whether pd's restore init container runs: the
+// service may restore through it now.
+func RestoreRunning(pd *corev1.Pod) bool {
+	for _, cs := range pd.Status.InitContainerStatuses {
+		if cs.Name == config.RestoreContainer {
+			return cs.State.Running != nil
+		}
+	}
+	return false
+}
 
 // ExecdDir is where execd is copied into the workload container.
 const ExecdDir = "/opt/sandbox-execd"

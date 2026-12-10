@@ -7,10 +7,10 @@
 #   - the anchor Deployment (no replicas) the pods name as their owner;
 #   - NetworkPolicies: sandbox pods accept traffic only from the service's
 #     pods (on INGRESS_PORTS only, when given: space separated ports or
-#     ranges such as 44772 45000-64999), and reach only DNS, the object
-#     store and the egress proxy (its pods in SERVICE_NS, port PROXY_PORT,
-#     default 3128; none with EGRESS_PROXY=none, for a service without
-#     egress_proxy: deploy/strict), plus their
+#     ranges such as 44772 45000-64999), and reach only DNS (none with
+#     DNS_EGRESS=none: deploy/strict) and the egress proxy (its pods in
+#     SERVICE_NS, port PROXY_PORT, default 3128; none with EGRESS_PROXY=none,
+#     for a service without egress_proxy: deploy/strict), plus their
 #     runtime's infra: RUNTIME_EGRESS (space separated runtime=file pairs, each
 #     file a YAML list of NetworkPolicy egress rules) gives each named
 #     runtime's pods, and only those (selected by the sandbox-service/runtime
@@ -26,19 +26,23 @@
 #
 #   deploy/namespace/render.sh SANDBOX_NS SERVICE_NS | kubectl apply -f -
 #
-# Object store egress: OBJECT_STORE_NAMESPACE (+ OBJECT_STORE_PORT, default
-# 9000) for one inside the cluster, or OBJECT_STORE_CIDR for one outside.
+# Sandbox pods never reach the object store: the service moves snapshots
+# through execd itself.
 set -eu
 ns=${1:?sandbox namespace}
 svc=${2:?service namespace}
-port=${OBJECT_STORE_PORT:-9000}
 proxy_port=${PROXY_PORT:-3128}
 if [ -n "${EXTRA_EGRESS_FILE:-}" ]; then
 	echo "render.sh: EXTRA_EGRESS_FILE is gone: give each runtime its infra in RUNTIME_EGRESS (and infra_egress)" >&2
 	exit 1
 fi
+if [ -n "${OBJECT_STORE_NAMESPACE:-}${OBJECT_STORE_CIDR:-}${OBJECT_STORE_PORT:-}" ]; then
+	echo "render.sh: OBJECT_STORE_* are gone: sandbox pods no longer reach the object store" >&2
+	exit 1
+fi
 case $proxy_port in '' | *[!0-9]*) echo "render.sh: PROXY_PORT '$proxy_port' is not a port" >&2; exit 1 ;; esac
 case ${EGRESS_PROXY:-on} in on | none) ;; *) echo "render.sh: EGRESS_PROXY '$EGRESS_PROXY' is not on or none" >&2; exit 1 ;; esac
+case ${DNS_EGRESS:-on} in on | none) ;; *) echo "render.sh: DNS_EGRESS '$DNS_EGRESS' is not on or none" >&2; exit 1 ;; esac
 isport() { # n: 1 to 65535
 	case $1 in '' | *[!0-9]* | 0*) return 1 ;; esac
 	[ "${#1}" -le 5 ] && [ "$1" -le 65535 ]
@@ -131,32 +135,26 @@ spec:
           podSelector: {matchLabels: {app.kubernetes.io/name: sandbox-service}}
 EOF
 [ -z "$ingress_ports" ] || echo "      ports: [${ingress_ports%, }]"
+# With neither DNS nor the proxy, "egress: []": no egress at all.
+if [ "${DNS_EGRESS:-on}" = none ] && [ "${EGRESS_PROXY:-on}" = none ]; then
+	echo "  egress: []"
+else
+	echo "  egress:"
+fi
+if [ "${DNS_EGRESS:-on}" = on ]; then
 cat <<EOF
-  egress:
     - to:
         - namespaceSelector: {}
           podSelector: {matchLabels: {k8s-app: kube-dns}}
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
 EOF
+fi
 if [ "${EGRESS_PROXY:-on}" = on ]; then
 cat <<EOF
     - to:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $svc}}
           podSelector: {matchLabels: {app.kubernetes.io/name: egress-proxy, app.kubernetes.io/part-of: sandbox-service}}
       ports: [{port: $proxy_port, protocol: TCP}]
-EOF
-fi
-if [ -n "${OBJECT_STORE_NAMESPACE:-}" ]; then
-cat <<EOF
-    - to:
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $OBJECT_STORE_NAMESPACE}}
-      ports: [{port: $port, protocol: TCP}]
-EOF
-elif [ -n "${OBJECT_STORE_CIDR:-}" ]; then
-cat <<EOF
-    - to:
-        - ipBlock: {cidr: $OBJECT_STORE_CIDR}
-      ports: [{port: $port, protocol: TCP}]
 EOF
 fi
 for pair in ${RUNTIME_EGRESS:-}; do
