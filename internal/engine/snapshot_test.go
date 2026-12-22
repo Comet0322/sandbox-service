@@ -391,3 +391,24 @@ func TestFailedPauseContinuesTheWorkload(t *testing.T) {
 		t.Fatal("the writer did not run again after the continue")
 	}
 }
+
+func TestSnapshotTooLargeMarker(t *testing.T) {
+	for _, stderr := range []string{
+		"SNAPSHOT_TOO_LARGE size=65687\n",
+		"warning\nSNAPSHOT_TOO_LARGE size=65687\nCommandExecError: 3",
+	} {
+		if !snapshotTooLarge.MatchString(stderr) {
+			t.Errorf("missed marker in %q", stderr)
+		}
+	}
+	for _, stderr := range []string{
+		"CommandExecError: 3",
+		"tar: SNAPSHOT_TOO_LARGE size=65687",
+		"SNAPSHOT_TOO_LARGE size=unknown",
+		"SNAPSHOT_TOO_LARGE size=65687: file changed",
+	} {
+		if snapshotTooLarge.MatchString(stderr) {
+			t.Errorf("mistook command failure for marker in %q", stderr)
+		}
+	}
+}

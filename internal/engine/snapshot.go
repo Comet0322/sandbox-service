@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -212,6 +213,10 @@ func (e *Engine) failSnapshot(ctx context.Context, sn *store.Snapshot, cause err
 	}
 }
 
+// execd may append a CommandExecError to stderr without reporting the
+// script's exit code. Match the complete marker line emitted by snapshotScript.
+var snapshotTooLarge = regexp.MustCompile(`(?m)^SNAPSHOT_TOO_LARGE size=[0-9]+$`)
+
 // takeSnapshot archives a running sandbox's declared files to key; strict
 // as in snapshotScript. The pod never reaches the object store: the
 // service downloads the archive through execd and streams it there.
@@ -228,7 +233,7 @@ func (e *Engine) takeSnapshot(ctx context.Context, sb *store.Sandbox, rt *config
 	}
 	if res.ExitCode != 0 {
 		msg := strings.TrimSpace(res.Stderr)
-		if res.ExitCode == 3 && strings.HasPrefix(lastLine(msg), "SNAPSHOT_TOO_LARGE size=") {
+		if snapshotTooLarge.MatchString(res.Stderr) {
 			return nil, &snapshotError{"SNAPSHOT_TOO_LARGE", fmt.Errorf("the snapshot exceeds %d bytes (%s)", rt.MaxBytes, msg)}
 		}
 		return nil, &snapshotError{"COMMAND_FAILED", fmt.Errorf("the snapshot command exited with %d: %s", res.ExitCode, lastLine(msg))}

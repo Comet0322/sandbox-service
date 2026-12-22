@@ -112,8 +112,15 @@ func shellExecd(t *testing.T, dir, tmp string, root int) int {
 				code = ee.ExitCode()
 			}
 		}
-		for _, ev := range []map[string]any{{"type": "stdout", "text": out.String()}, {"type": "stderr", "text": errb.String()},
-			{"type": "execution_complete", "exit_code": code}} {
+		end := map[string]any{"type": "execution_complete", "exit_code": code}
+		if code != 0 {
+			// The pinned execd reports a failed command as an error event
+			// after stderr, with its exit status in evalue, not exit_code.
+			end = map[string]any{"type": "error", "error": map[string]string{
+				"ename": "CommandExecError", "evalue": strconv.Itoa(code),
+			}}
+		}
+		for _, ev := range []map[string]any{{"type": "stdout", "text": out.String()}, {"type": "stderr", "text": errb.String()}, end} {
 			b, _ := json.Marshal(ev)
 			fmt.Fprintf(w, "data: %s\n\n", b)
 		}
@@ -282,6 +289,10 @@ runtimes:
 		}
 	}
 	checkFailure(pause.ID)
+	if !strings.HasPrefix(got.Message, "the snapshot exceeds 1024 bytes (SNAPSHOT_TOO_LARGE size=") ||
+		!strings.HasSuffix(got.Message, "\nCommandExecError: 3)") {
+		t.Fatalf("unexpected pause diagnostic: %q", got.Message)
+	}
 	const pauseSample = `sandbox_snapshot_failures_total{kind="pause",reason="SNAPSHOT_TOO_LARGE"} 1`
 	samples(pauseSample)
 
