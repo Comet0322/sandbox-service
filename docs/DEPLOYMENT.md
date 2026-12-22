@@ -26,13 +26,13 @@ Build from a release tag (see [CHANGELOG.md](../CHANGELOG.md)); all three
 images carry the release's version as their tag:
 
 ```bash
-git checkout v0.6.0
-docker build -t registry.example.internal/sandbox-service:v0.6.0 .
-docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.6.0 .
-docker build -f Dockerfile.egress-proxy -t registry.example.internal/egress-proxy:v0.6.0 .
-docker push registry.example.internal/sandbox-service:v0.6.0
-docker push registry.example.internal/sandbox-execd:v0.6.0
-docker push registry.example.internal/egress-proxy:v0.6.0
+git checkout v0.7.0
+docker build -t registry.example.internal/sandbox-service:v0.7.0 .
+docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.7.0 .
+docker build -f Dockerfile.egress-proxy -t registry.example.internal/egress-proxy:v0.7.0 .
+docker push registry.example.internal/sandbox-service:v0.7.0
+docker push registry.example.internal/sandbox-execd:v0.7.0
+docker push registry.example.internal/egress-proxy:v0.7.0
 ```
 
 Image tags:
@@ -184,6 +184,19 @@ time and never has fewer ready replicas than it should (`RollingUpdate`,
 old or new, runs the runtime set stored in Postgres, so warm pools move
 once ([ADR 0005](adr/0005-warm-pool-runtime-settings-in-postgres.md)).
 Use this strategy only when the versions can run together.
+
+### Upgrading to v0.7.0
+
+From v0.6.0 or v0.5.1, roll all three images to v0.7.0 and increase
+`runtimes_version` for the execd image tag. For earlier versions follow
+the requirements below, including `Recreate` for control. No new migration,
+permissions or configuration fields are required. To roll back to v0.6.0,
+restore its image tags with another increase in `runtimes_version`.
+
+Wait for all control replicas to update before relying on the new
+`sandbox_snapshot_failures_total{kind,reason}` counter or seven-day retention
+of failed pause and client snapshot records. Older controllers may clean
+them up sooner. Explicit client snapshot deletion still overrides retention.
 
 ### Upgrading to v0.6.0
 

@@ -24,6 +24,31 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+## [v0.7.0] - 2026-12-22
+
+### Snapshot failures
+
+- Count failed attempts in `sandbox_snapshot_failures_total{kind,reason}`
+  on the control replicas. Oversized snapshots report `SNAPSHOT_TOO_LARGE`
+  even when execd appends a command error. A failed pause leaves the
+  sandbox running.
+- Automatic cleanup keeps failed pause and client snapshot records for
+  168 hours from the failure, even after sandbox termination. This applies
+  to records still present at upgrade. Explicit deletion of a failed client
+  snapshot still takes effect immediately. Ready snapshot expiry is unchanged.
+  See the [kind verification](docs/evidence/v0.7.0-snapshots.md).
+
+### Deployment and compatibility
+
+- Go 1.27.5 and execd `720eb5f959644e3358737d42894a72d1737850c0`
+  are unchanged. No migration, RBAC or API change.
+- Roll from v0.6.0 or v0.5.1 with all three images at v0.7.0 and a higher
+  `runtimes_version`. From v0.5.0 or earlier use `Recreate` for control
+  and follow the [upgrade requirements](docs/DEPLOYMENT.md#upgrading-to-v060).
+  Older controllers can still remove failures early during rollout or rollback.
+- OpenSandbox lifecycle spec 0.1.0, Python SDK `opensandbox==1.3.0` and
+  Go SDK `github.com/alibaba/OpenSandbox/sdks/sandbox/go v1.3.0`.
+
 ## [v0.6.0] - 2026-12-22
 
 ### Added
@@ -532,7 +557,8 @@ its decisions recorded and execd on the latest security fork.
   call (`test/sdk`).
 - OMA's OpenSandbox adapter at OMA `b51ca89` (`test/oma`).
 
-[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.7.0...HEAD
+[v0.7.0]: https://github.com/Comet0322/sandbox-service/compare/v0.6.0...v0.7.0
 [v0.6.0]: https://github.com/Comet0322/sandbox-service/compare/v0.5.1...v0.6.0
 [v0.5.1]: https://github.com/Comet0322/sandbox-service/compare/v0.5.0...v0.5.1
 [v0.5.0]: https://github.com/Comet0322/sandbox-service/compare/v0.4.0...v0.5.0
