@@ -7,7 +7,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/sandbox-service ./cmd/sandbox-service
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=build /out/sandbox-service /sandbox-service
 USER 65532:65532
 HEALTHCHECK --interval=30s --timeout=5s CMD ["/sandbox-service", "-healthcheck"]
