@@ -375,6 +375,37 @@ What an answer proves, and its limits:
 
 **sandbox-manager**: its client of this API (sandbox-manager repository).
 
+## Live Pod inventory
+
+`GET /v1/live-pods` is a read-only service extension for display. Use a
+normal lifecycle key. There are no filters or pagination. The response
+covers that client's current assignments in its allowed runtimes and
+their configured namespaces. Resolver keys receive 403.
+
+```json
+{"observedAt":"2026-12-22T03:00:00Z","pods":[{"sandboxId":"sbx123","generation":2,"uid":"586d3335-2f58-4e46-b1db-8b3ef051469d"}]}
+```
+
+Join on sandbox ID and generation (an integer here, a decimal string in
+sandbox extensions). Count distinct Kubernetes UIDs. Pending and other
+nonterminal phases count even before readiness. A deletion timestamp,
+Failed or Succeeded excludes a Pod. A spare or a snapshot alone contributes
+nothing. Both database rows must agree on the current assignment, so an
+old Pod left over during replacement cannot count for a new generation.
+A claim becomes visible only once the sandbox records it.
+
+`observedAt` is the UTC start of the read. One database query precedes a
+fresh Kubernetes list per namespace with assignments. Each list has its
+own observation time. Changes between reads can show up on the next poll.
+The service matches namespace, generated name, instance, role, runtime and
+template hash. It reads the UID from Kubernetes and stores no historical
+UID to detect external recreation with identical name and labels.
+
+A successful empty read has `"pods":[]`. A failed database or Kubernetes
+read returns 503 without partial results. Treat errors, including 501 from
+older replicas, as unavailable. Keep the last good sample marked stale
+or show unknown until the next successful read.
+
 ## API compatibility
 
 The API follows OpenSandbox's lifecycle spec (0.1.0) for what it

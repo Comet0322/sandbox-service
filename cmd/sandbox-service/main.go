@@ -146,7 +146,7 @@ func run(cfgPath, role, apiAddr, gwAddr, adminAddr string, log *slog.Logger) err
 			log.Error("namespace unhealthy", "namespace", ns, "reason", "pods cannot be listed")
 		}
 		go eng.Run(ctx)
-		srv := api.New(cfg, rts, st, keys, obj, eng, log)
+		srv := api.New(cfg, rts, st, keys, obj, eng, kc, log)
 		servers = append(servers, &http.Server{Addr: apiAddr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second})
 		admin.HandleFunc("GET /v1/admin/health", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")

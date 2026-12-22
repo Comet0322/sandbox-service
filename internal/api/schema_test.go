@@ -309,3 +309,12 @@ func TestResolveShape(t *testing.T) {
 		}
 	}
 }
+
+// This service extension has no OpenSandbox schema. Pin its complete
+// wire shape separately so the SDK fixtures remain lifecycle-only.
+func TestInventoryJSON(t *testing.T) {
+	got, err := json.Marshal(podInventory{"2026-12-22T00:00:00Z", []livePod{{"sbx1", 2, "uid1"}}})
+	if err != nil || string(got) != `{"observedAt":"2026-12-22T00:00:00Z","pods":[{"sandboxId":"sbx1","generation":2,"uid":"uid1"}]}` {
+		t.Fatalf("%s: %v", got, err)
+	}
+}

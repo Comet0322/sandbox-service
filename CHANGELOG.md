@@ -24,6 +24,12 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+### Added
+
+- `GET /v1/live-pods` lists the authenticated client's live Pod UIDs by
+  sandbox ID and generation. No migration, RBAC or configuration change.
+  A rolling update from v0.5.1 is supported.
+
 ### Security
 
 - Build the service, egress proxy and execd with Go 1.27.5. CI and the

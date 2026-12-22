@@ -1092,3 +1092,22 @@ func (s *Store) UpgradeGuard(ctx context.Context) (GuardStatus, error) {
 	}
 	return GuardStatus{}, nil
 }
+
+// PodBinding is the current assignment, including pods still starting.
+type PodBinding struct {
+	SandboxID, Namespace, Name, Runtime, Hash string
+	Generation                                int
+}
+
+// PodBindings requires both sides of the assignment to agree. A claim
+// precedes SaveOp, and old pod rows can outlast a change of generation.
+func (s *Store) PodBindings(ctx context.Context, client string, runtimes []string) ([]PodBinding, error) {
+	rows, err := s.db.Query(ctx, `SELECT s.id, p.namespace, p.name, p.runtime, p.hash, p.generation
+		FROM sandboxes s JOIN pods p ON p.sandbox_id = s.id AND p.name = s.pod
+			AND p.namespace = s.namespace AND p.runtime = s.runtime AND p.generation = s.generation
+		WHERE s.client = $1 AND s.runtime = ANY($2) AND p.generation > 0`, client, runtimes)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[PodBinding])
+}

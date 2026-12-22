@@ -554,3 +554,20 @@ func securityContext(rt *config.Runtime) *corev1.SecurityContext {
 		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 	}
 }
+
+// ListSandboxPods reads Kubernetes directly for the inventory. HasSynced
+// only confirms the initial list and cannot detect a disconnected watch.
+func (c *Client) ListSandboxPods(ctx context.Context, ns string) ([]corev1.Pod, error) {
+	if ns == "" || c.listers[ns] == nil {
+		return nil, fmt.Errorf("namespace outside service scope")
+	}
+	sel := labels.SelectorFromSet(labels.Set{ManagedBy: ManagedByValue, InstanceLabel: c.instance, RoleLabel: "sandbox"})
+	list, err := c.cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: sel.String()})
+	if err != nil {
+		return nil, err
+	}
+	if list.Continue != "" {
+		return nil, fmt.Errorf("incomplete pod list")
+	}
+	return list.Items, nil
+}

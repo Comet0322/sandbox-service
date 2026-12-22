@@ -56,14 +56,15 @@ type Server struct {
 	keys *secret.Keys
 	obj  *objstore.Store
 	eng  Engine
+	kc   PodReader
 	log  *slog.Logger
 	now  func() time.Time
 }
 
 // New makes the API. Runtime settings come from rts, never from cfg's
 // runtimes (ADR 0005); cfg gives the clients.
-func New(cfg *config.Config, rts *runtimes.Source, st *store.Store, keys *secret.Keys, obj *objstore.Store, eng Engine, log *slog.Logger) *Server {
-	return &Server{cfg: cfg, rts: rts, st: st, keys: keys, obj: obj, eng: eng, log: log, now: time.Now}
+func New(cfg *config.Config, rts *runtimes.Source, st *store.Store, keys *secret.Keys, obj *objstore.Store, eng Engine, kc PodReader, log *slog.Logger) *Server {
+	return &Server{cfg: cfg, rts: rts, st: st, keys: keys, obj: obj, eng: eng, kc: kc, log: log, now: time.Now}
 }
 
 // Handler routes /v1.
@@ -71,6 +72,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/sandboxes", s.auth(s.create))
 	mux.HandleFunc("GET /v1/sandboxes", s.auth(s.list))
+	mux.HandleFunc("GET /v1/live-pods", s.auth(s.livePods))
 	mux.HandleFunc("GET /v1/sandboxes/{id}", s.auth(s.get))
 	mux.HandleFunc("DELETE /v1/sandboxes/{id}", s.auth(s.delete))
 	mux.HandleFunc("PATCH /v1/sandboxes/{id}/metadata", s.auth(s.patchMetadata))

@@ -74,6 +74,11 @@ const resolverKey = "resolver-key-0123456789"
 // returns the keys too.
 func newServerWith(t *testing.T, st *store.Store, runtimeYAML string, eng Engine) (http.Handler, *secret.Keys) {
 	t.Helper()
+	return serverWithPods(t, st, runtimeYAML, eng, nil)
+}
+
+func serverWithPods(t *testing.T, st *store.Store, runtimeYAML string, eng Engine, kc PodReader) (http.Handler, *secret.Keys) {
+	t.Helper()
 	dir := t.TempDir()
 	w := func(name, content string) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
@@ -115,7 +120,7 @@ runtimes:
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(cfg, runtimes.Fixed(cfg.RuntimeSet()), st, keys, nil, eng, slog.New(slog.NewTextHandler(io.Discard, nil))).Handler(), keys
+	return New(cfg, runtimes.Fixed(cfg.RuntimeSet()), st, keys, nil, eng, kc, slog.New(slog.NewTextHandler(io.Discard, nil))).Handler(), keys
 }
 
 func do(t *testing.T, h http.Handler, method, path string, body any) (int, []byte) {
