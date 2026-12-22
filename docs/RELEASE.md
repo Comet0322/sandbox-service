@@ -88,8 +88,10 @@ Read `report.md` in the run directory scan.sh prints:
   `-resolve-url` flag) and G304 in `cmd/egress-proxy/main.go` (1, the
   operator's `-resolver-key-file` flag).
 - govulncheck, OSV, Trivy: no known-fixable vulnerability; a fixed Go
-  standard library vulnerability means bumping the toolchain (`go.mod`,
-  `Dockerfile`, `Dockerfile.execd`).
+  standard library vulnerability means bumping the toolchain in both
+  `go.mod` and `test/sdk/go/go.mod`, the Go version in
+  `.github/workflows/ci.yml`, and the builders in `Dockerfile`,
+  `Dockerfile.egress-proxy` and `Dockerfile.execd`.
 - Scan the three images built in step 6 with Trivy as well when execd's pin
   or a base image changed.
 

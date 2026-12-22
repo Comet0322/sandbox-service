@@ -14,7 +14,7 @@ ARG OPENSANDBOX_REPO=https://github.com/Comet0322/OpenSandbox.git
 # security/main-4ecb90c-r3
 ARG OPENSANDBOX_COMMIT=2a87a12db283083b8a07a405c6f8ce3315f504de
 
-FROM golang:1.27.4 AS build
+FROM golang:1.27.5 AS build
 ARG OPENSANDBOX_REPO
 ARG OPENSANDBOX_COMMIT
 WORKDIR /src

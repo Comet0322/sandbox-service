@@ -24,6 +24,14 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+### Security
+
+- Build the service, egress proxy and execd with Go 1.27.5. CI and the
+  Go SDK contract tests use the same toolchain. Both modules still require
+  Go 1.26.10.
+- Update the service module to golang.org/x/net v0.64.0 and its required
+  golang.org/x/crypto v0.60.0. The execd module is pinned separately (ADR 0002).
+
 ## [v0.5.1] - 2026-12-10
 
 A sandbox pod never connects to the object store, and no presigned URL
