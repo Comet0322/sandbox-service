@@ -24,6 +24,21 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+### Security
+
+- Build the service, egress proxy and execd with Go 1.27.5. CI and the
+  Go SDK contract tests use the same toolchain. Both modules still require
+  Go 1.26.10.
+- Update the service module to golang.org/x/net v0.64.0 and its required
+  golang.org/x/crypto v0.60.0.
+- Pin execd to security/main-4ecb90c-r4 at
+  `720eb5f959644e3358737d42894a72d1737850c0` (ADR 0002). Its separate
+  module now uses x/net v0.64.0, x/crypto v0.60.0, x/sys v0.50.0 and
+  x/text v0.44.0. No migration or API change is required.
+- Use distroless static Debian 13 nonroot for the service and proxy to pick
+  up certificate and time zone updates. Apply Alpine 3.22 package upgrades
+  when building execd to include BusyBox, OpenSSL and zlib fixes.
+
 ## [v0.5.1] - 2026-12-10
 
 A sandbox pod never connects to the object store, and no presigned URL

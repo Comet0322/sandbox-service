@@ -26,13 +26,13 @@ included. Suppression comments (`nosemgrep`, `#nosec`) are not accepted.
 
 - execd is built from `Comet0322/OpenSandbox`, branch
   `security/main-<upstream sha>[-rN]`; `-rN` is the Nth revision of the
-  fixes on the same upstream. Today: `security/main-4ecb90c-r3` at
-  `2a87a12db283083b8a07a405c6f8ce3315f504de` (upstream `4ecb90c0a`).
+  fixes on the same upstream. Today: `security/main-4ecb90c-r4` at
+  `720eb5f959644e3358737d42894a72d1737850c0` (upstream `4ecb90c0a`).
 - `Dockerfile.execd` pins the commit in `OPENSANDBOX_COMMIT`. The repository
   is the build arg `OPENSANDBOX_REPO`, so a build inside the company points
   at its internal mirror of the fork with no change to the file.
 - The fork carries scanner fixes only: renamed identifiers, a launcher that
-  calls `execve`, literals made non-literal. Env names, headers, JSON keys
+  calls `execve`, literals made non-literal and security dependency updates. Env names, headers, JSON keys
   and other wire strings stay upstream's, pinned by a test in the fork. Any
   other change goes upstream or around execd.
 - Every pin change is a line in `CHANGELOG.md` and is followed by a scan
@@ -48,6 +48,10 @@ included. Suppression comments (`nosemgrep`, `#nosec`) are not accepted.
   scanner reported (r3 the last one, `router.go:292`); under
   `components/execd` they change `pkg/web/router.go` (one local) and four
   test files, nothing on the wire.
-  v0.1.0 moves the pin to r3.
+  v0.1.0 moves the pin to r3 (`2a87a12db283083b8a07a405c6f8ce3315f504de`).
+- r4 updates execd dependencies to address scanner findings in x/net and
+  x/crypto. [OpenSandbox PR #1](https://github.com/Comet0322/OpenSandbox/pull/1)
+  changes the module files and fork notes only. The service module cannot
+  update dependencies in the separately built execd binary.
 - ADR 0001's "unmodified" now means "no changes of ours but scanner fixes"
   (its update of 2026-12-04).

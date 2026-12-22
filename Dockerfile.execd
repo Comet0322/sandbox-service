@@ -1,7 +1,7 @@
 # OpenSandbox's execd, built from the security fork; see SECURITY-FORK.md
 # there. The fork is upstream (here 4ecb90c0a) plus fixes for the company's
 # scanners (flawfinder, gosec G101, hard-coded credentials) that rename
-# identifiers and harden the native launcher; env names, headers and wire
+# identifiers, harden the native launcher and update dependencies; env names, headers and wire
 # strings are upstream's. Built from a pinned commit, in a small image with
 # the tools the service's snapshot and restore scripts use (GNU tar with
 # zstd); no curl: the service moves snapshots itself, through execd. Bump
@@ -11,10 +11,10 @@
 # at its internal mirror of the fork (same commit):
 #   docker build -f Dockerfile.execd --build-arg OPENSANDBOX_REPO=https://git.internal/.../OpenSandbox.git .
 ARG OPENSANDBOX_REPO=https://github.com/Comet0322/OpenSandbox.git
-# security/main-4ecb90c-r3
-ARG OPENSANDBOX_COMMIT=2a87a12db283083b8a07a405c6f8ce3315f504de
+# security/main-4ecb90c-r4
+ARG OPENSANDBOX_COMMIT=720eb5f959644e3358737d42894a72d1737850c0
 
-FROM golang:1.27.4 AS build
+FROM golang:1.27.5 AS build
 ARG OPENSANDBOX_REPO
 ARG OPENSANDBOX_COMMIT
 WORKDIR /src
@@ -24,7 +24,7 @@ WORKDIR /src/components/execd
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/execd .
 
 FROM alpine:3.22
-RUN apk add --no-cache tar zstd
+RUN apk upgrade --no-cache && apk add --no-cache tar zstd
 COPY --from=build /out/execd /usr/local/bin/execd
 USER 65532:65532
 # Health is checked by the Kubernetes probes of the pod it runs in.
