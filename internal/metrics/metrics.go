@@ -20,6 +20,7 @@ type Metrics struct {
 	started    *prometheus.HistogramVec
 	ops        *prometheus.HistogramVec
 	snapBytes  *prometheus.HistogramVec
+	snapFailed *prometheus.CounterVec
 	snapTime   *prometheus.HistogramVec
 	wake       *prometheus.CounterVec
 	requests   *prometheus.CounterVec
@@ -48,6 +49,8 @@ func New() *Metrics {
 			Help: "Time a replica worked on a sandbox, by state.", Buckets: timeBuckets}, []string{"state"}),
 		snapBytes: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "sandbox_snapshot_bytes",
 			Help: "Snapshot sizes, by kind (pause, client).", Buckets: prometheus.ExponentialBuckets(1<<16, 4, 10)}, []string{"kind"}),
+		snapFailed: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sandbox_snapshot_failures_total",
+			Help: "Failed snapshot attempts by kind and reason."}, []string{"kind", "reason"}),
 		snapTime: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "sandbox_snapshot_seconds",
 			Help: "Snapshot durations, by kind.", Buckets: timeBuckets}, []string{"kind"}),
 		wake: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sandbox_gateway_wake_total",
@@ -63,7 +66,7 @@ func New() *Metrics {
 		guard: prometheus.NewGauge(prometheus.GaugeOpts{Name: "sandbox_upgrade_guard_held",
 			Help: "1 while warm pools are held because clients of a version before v0.2.0 may still run (upgrade guard)."}),
 	}
-	m.reg.MustRegister(m.sandboxes, m.podCreated, m.podFailed, m.podReady, m.started, m.ops, m.snapBytes, m.snapTime,
+	m.reg.MustRegister(m.sandboxes, m.podCreated, m.podFailed, m.podReady, m.started, m.ops, m.snapBytes, m.snapTime, m.snapFailed,
 		m.wake, m.requests, m.throttled, m.rtVersion, m.rtBehind, m.guard, prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
 	return m
 }
@@ -87,6 +90,10 @@ func (m *Metrics) ObserveOp(state string, d time.Duration) {
 }
 func (m *Metrics) Wake(outcome string)    { m.wake.WithLabelValues(outcome).Inc() }
 func (m *Metrics) Request(outcome string) { m.requests.WithLabelValues(outcome).Inc() }
+func (m *Metrics) SnapshotFailure(kind, reason string) {
+	m.snapFailed.WithLabelValues(kind, reason).Inc()
+}
+
 func (m *Metrics) Snapshot(kind string, size int64, d time.Duration) {
 	m.snapBytes.WithLabelValues(kind).Observe(float64(size))
 	m.snapTime.WithLabelValues(kind).Observe(d.Seconds())

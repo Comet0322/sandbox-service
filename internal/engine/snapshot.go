@@ -189,26 +189,49 @@ func quoteAll(xs []string) []string {
 	return out
 }
 
+// Only service-defined codes become labels. Preserve the original message
+// for the sandbox's PAUSE_FAILED status.
+type snapshotError struct {
+	reason string
+	error
+}
+
+func (err *snapshotError) Unwrap() error { return err.error }
+
+func (e *Engine) failSnapshot(ctx context.Context, sn *store.Snapshot, cause error) {
+	sn.State, sn.Reason, sn.Message = store.SnapFailed, "FAILED", cause.Error()
+	var failure *snapshotError
+	if errors.As(cause, &failure) {
+		sn.Reason = failure.reason
+	}
+	// Only the worker that changed Creating to Failed counts the attempt.
+	if ok, err := e.st.FinishSnapshot(ctx, sn); err != nil {
+		e.log.Warn("record snapshot failure", "snapshot", sn.ID, "error", err)
+	} else if ok {
+		e.m.SnapshotFailure(sn.Kind, sn.Reason)
+	}
+}
+
 // takeSnapshot archives a running sandbox's declared files to key; strict
 // as in snapshotScript. The pod never reaches the object store: the
 // service downloads the archive through execd and streams it there.
 func (e *Engine) takeSnapshot(ctx context.Context, sb *store.Sandbox, rt *config.Runtime, ip, key string, strict bool) (*snapResult, error) {
 	if rt.Snapshot == nil {
-		return nil, errors.New("the runtime keeps no snapshot")
+		return nil, &snapshotError{"SNAPSHOT_DISABLED", errors.New("the runtime keeps no snapshot")}
 	}
 	start := time.Now()
 	base, ticket := e.serviceBase(rt, sb.Namespace, sb.Pod, ip), e.keys.Execd(sb.ID, sb.Generation)
 	res, err := e.ex.Run(ctx, base, ticket, snapshotScript(rt, strict),
 		map[string]string{"SNAPSHOT_DIR": rt.SnapshotMount}, snapshotTimeout)
 	if err != nil {
-		return nil, fmt.Errorf("execd: %w", err)
+		return nil, &snapshotError{"EXECD_FAILED", fmt.Errorf("execd: %w", err)}
 	}
 	if res.ExitCode != 0 {
 		msg := strings.TrimSpace(res.Stderr)
-		if strings.Contains(msg, "SNAPSHOT_TOO_LARGE") {
-			return nil, fmt.Errorf("the snapshot exceeds %d bytes (%s)", rt.MaxBytes, msg)
+		if res.ExitCode == 3 && strings.HasPrefix(lastLine(msg), "SNAPSHOT_TOO_LARGE size=") {
+			return nil, &snapshotError{"SNAPSHOT_TOO_LARGE", fmt.Errorf("the snapshot exceeds %d bytes (%s)", rt.MaxBytes, msg)}
 		}
-		return nil, fmt.Errorf("the snapshot command exited with %d: %s", res.ExitCode, lastLine(msg))
+		return nil, &snapshotError{"COMMAND_FAILED", fmt.Errorf("the snapshot command exited with %d: %s", res.ExitCode, lastLine(msg))}
 	}
 	out, file := &snapResult{}, ""
 	for _, line := range strings.Split(res.Stdout, "\n") {
@@ -228,11 +251,11 @@ func (e *Engine) takeSnapshot(ctx context.Context, sb *store.Sandbox, rt *config
 		}
 	}
 	if out.SHA256 == "" || !strings.HasSuffix(file, "/snapshot.tar.zst") {
-		return nil, fmt.Errorf("the snapshot command gave no result: %s", lastLine(res.Stdout))
+		return nil, &snapshotError{"INVALID_RESULT", fmt.Errorf("the snapshot command gave no result: %s", lastLine(res.Stdout))}
 	}
 	defer e.dropStaged(base, ticket, path.Dir(file))
 	if err := e.storeArchive(ctx, base, ticket, file, key, out.Size, out.SHA256); err != nil {
-		return nil, err
+		return nil, &snapshotError{"ARCHIVE_FAILED", err}
 	}
 	out.Took = time.Since(start)
 	return out, nil
@@ -375,24 +398,23 @@ func (e *Engine) snapshotOp(ctx context.Context, sn *store.Snapshot) {
 		e.audit("snapshot deleted", "snapshot", sn.ID)
 		return
 	}
-	failed := func(msg string) {
-		sn.State, sn.Reason, sn.Message = store.SnapFailed, "FAILED", msg
-		_, _ = e.st.FinishSnapshot(ctx, sn)
-		e.audit("snapshot failed", "snapshot", sn.ID, "sandbox", sn.SandboxID, "error", msg)
+	failed := func(err error) {
+		e.failSnapshot(ctx, sn, err)
+		e.audit("snapshot failed", "snapshot", sn.ID, "sandbox", sn.SandboxID, "error", err.Error())
 	}
 	sb, err := e.st.GetSandbox(ctx, sn.SandboxID, "")
 	if err != nil || sb.State != store.Running || sb.PodIP == "" {
-		failed("the sandbox is not running")
+		failed(&snapshotError{"SANDBOX_NOT_RUNNING", errors.New("the sandbox is not running")})
 		return
 	}
 	rt := e.runtime(sb.Runtime)
 	if rt == nil {
-		failed("the runtime is no longer configured")
+		failed(&snapshotError{ReasonRuntimeGone, errors.New("the runtime is no longer configured")})
 		return
 	}
 	res, err := e.takeSnapshot(ctx, sb, rt, sb.PodIP, sn.ObjectKey, false)
 	if err != nil {
-		failed(err.Error())
+		failed(err)
 		return
 	}
 	sn.State, sn.Size, sn.SHA256 = store.SnapReady, &res.Size, res.SHA256

@@ -310,7 +310,7 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		return back(ReasonPauseAborted, "activity arrived while pausing")
 	}
 	snapID := fmt.Sprintf("pause-%s-%d-%s", sb.ID, sb.Generation, secret.RandomID(3))
-	sn := &store.Snapshot{ID: snapID, Client: sb.Client, Runtime: sb.Runtime, SandboxID: sb.ID,
+	sn := &store.Snapshot{ID: snapID, Kind: store.KindPause, Client: sb.Client, Runtime: sb.Runtime, SandboxID: sb.ID,
 		ObjectKey: e.obj.Key(e.cfg.Instance, sb.ID, snapID)}
 	if err := e.st.InsertPauseSnapshot(ctx, sn); err != nil {
 		return err
@@ -323,10 +323,11 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 	var res *snapResult
 	if err == nil {
 		res, err = e.takeSnapshot(ctx, sb, rt, p.IP, sn.ObjectKey, true)
+	} else {
+		err = &snapshotError{"STOP_FAILED", err}
 	}
 	if err != nil {
-		sn.State, sn.Reason, sn.Message = store.SnapFailed, "FAILED", err.Error()
-		_, _ = e.st.FinishSnapshot(ctx, sn)
+		e.failSnapshot(ctx, sn, err)
 		e.audit("pause failed", "sandbox", sb.ID, "error", err.Error())
 		if p, perr := alive(); perr == nil && p == nil {
 			return lostPod("the pod was lost while pausing")
@@ -399,7 +400,7 @@ func (e *Engine) activeSince(ctx context.Context, sb *store.Sandbox) bool {
 	return err == nil && cur.LastActivityAt.After(sb.TransitionAt)
 }
 
-// stop deletes a sandbox's pod and its pause snapshots.
+// stop deletes a sandbox's pod and its non-failed pause snapshots.
 func (e *Engine) stop(ctx context.Context, sb *store.Sandbox) error {
 	if sb.Pod != "" {
 		if err := e.deletePod(ctx, sb.Namespace, sb.Pod, "stopped"); err != nil {
@@ -411,6 +412,9 @@ func (e *Engine) stop(ctx context.Context, sb *store.Sandbox) error {
 		return err
 	}
 	for _, sn := range snaps {
+		if sn.State == store.SnapFailed {
+			continue // retained independently of the sandbox
+		}
 		if err := e.obj.Delete(ctx, sn.ObjectKey); err != nil {
 			return err
 		}

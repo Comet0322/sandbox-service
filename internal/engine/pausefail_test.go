@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/Comet0322/sandbox-service/internal/api"
 
 	"github.com/Comet0322/sandbox-service/internal/config"
 	"github.com/Comet0322/sandbox-service/internal/kube"
@@ -208,7 +213,10 @@ runtimes:
 		t.Fatal(err)
 	}
 	e := New(cfg, rts, st, kube.New(fake.NewClientset(), cfg.Instance, nil, nil), keys, obj, metrics.New(), log)
+	e.obj = &memObjects{objs: map[string][]byte{}}
 	rt := e.runtime("r1")
+	samples := checkSnapshotSamples(t, e.m)
+	samples("")
 
 	now := time.Now()
 	sb := &store.Sandbox{ID: "sbxpausefail", Client: "a", Runtime: "r1", State: store.Pending, Generation: 1,
@@ -255,5 +263,140 @@ runtimes:
 			t.Fatal("the writer does not run again")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+
+	snaps, err := st.PauseSnapshotsOf(ctx, sb.ID)
+	if err != nil || len(snaps) != 1 {
+		t.Fatalf("pause snapshots %v: %v", snaps, err)
+	}
+	pause := snaps[0]
+	checkFailure := func(id string) {
+		t.Helper()
+		sn, err := st.GetSnapshot(ctx, id, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("snapshots %s %s %s %s %s", sn.ID, sn.Kind, sn.State, sn.Reason, sn.TransitionAt)
+		if sn.State != store.SnapFailed || sn.Reason != "SNAPSHOT_TOO_LARGE" {
+			t.Fatalf("unexpected snapshot %s %s", sn.State, sn.Reason)
+		}
+	}
+	checkFailure(pause.ID)
+	const pauseSample = `sandbox_snapshot_failures_total{kind="pause",reason="SNAPSHOT_TOO_LARGE"} 1`
+	samples(pauseSample)
+
+	// A second worker finishing the same attempt must not count it again.
+	e.failSnapshot(ctx, pause, errors.New("late result"))
+	samples(pauseSample)
+	clientSnapshot := func(id, want string) {
+		t.Helper()
+		sn, err := st.InsertSnapshot(ctx, &store.Snapshot{ID: id, SandboxID: sb.ID, Client: sb.Client, Runtime: sb.Runtime,
+			Kind: store.KindClient, State: store.SnapCreating, CreatedAt: time.Now(), ObjectKey: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.snapshotOp(ctx, sn)
+		stored, err := st.GetSnapshot(ctx, id, sb.Client)
+		if err != nil || stored.State != want {
+			t.Fatalf("%s: %v %v", id, stored, err)
+		}
+	}
+	clientSnapshot("large", store.SnapFailed)
+	const both = `sandbox_snapshot_failures_total{kind="client",reason="SNAPSHOT_TOO_LARGE"} 1` + "\n" + pauseSample
+	samples(both)
+	if err := os.Remove(filepath.Join(vol, "noise")); err != nil {
+		t.Fatal(err)
+	}
+	clientSnapshot("small", store.SnapReady)
+	t.Log("small client snapshot Ready")
+	samples(both)
+
+	req := httptest.NewRequest(http.MethodDelete, "/v1/sandboxes/"+sb.ID, nil)
+	req.Header.Set("OPEN-SANDBOX-API-KEY", "client-a-key-0123456789")
+	rec := httptest.NewRecorder()
+	api.New(cfg, rts, st, keys, obj, e, log).Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("terminate: %d %s", rec.Code, rec.Body)
+	}
+	claimed, err = st.ClaimOps(ctx, "t", time.Minute, 1)
+	if err != nil || len(claimed) != 1 || claimed[0].State != store.Stopping {
+		t.Fatalf("terminate claim: %v %v", claimed, err)
+	}
+	if err := e.stop(ctx, claimed[0]); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("DELETE %s returned %d, sandbox %s", req.URL, rec.Code, claimed[0].State)
+	checkFailure(pause.ID)
+	if err := st.PurgeEnded(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetSandbox(ctx, sb.ID, ""); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("purge: %v", err)
+	}
+
+	db, err := pgx.Connect(ctx, cfg.Database.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close(ctx)
+	sweep := func(age string) {
+		t.Helper()
+		// Client archive retention has already elapsed. Failure retention
+		// uses the time of failure, even after the sandbox row is gone.
+		tag, err := db.Exec(ctx, `UPDATE snapshots SET transition_at = now() - $1::interval, expires_at = now() - interval '1 hour' WHERE state = 'Failed'`, age)
+		if err != nil || tag.RowsAffected() != 2 {
+			t.Fatalf("age failures: %v %v", tag, err)
+		}
+		if err := e.sweep(ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("swept at %s", age)
+	}
+	sweep("167 hours 59 minutes")
+	checkFailure(pause.ID)
+	checkFailure("large")
+	sweep("168 hours")
+	ops, err := st.ClaimSnapshotOps(ctx, "t", time.Minute, 10)
+	if err != nil || len(ops) != 1 || ops[0].ID != "large" || ops[0].State != store.SnapDeleting {
+		t.Fatalf("expiry: %v %v", ops, err)
+	}
+	e.snapshotOp(ctx, ops[0])
+	for _, id := range []string{pause.ID, "large"} {
+		if _, err := st.GetSnapshot(ctx, id, ""); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("%s after expiry: %v", id, err)
+		}
+	}
+	if sn, err := st.GetSnapshot(ctx, "small", sb.Client); err != nil || sn.State != store.SnapReady {
+		t.Fatalf("successful snapshot after sweep: %v %v", sn, err)
+	}
+	samples(both)
+}
+
+func checkSnapshotSamples(t *testing.T, m *metrics.Metrics) func(string) {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", m.Handler())
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return func(want string) {
+		t.Helper()
+		resp, err := http.Get(server.URL + "/metrics")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("metrics: %d %v", resp.StatusCode, err)
+		}
+		var lines []string
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(line, "sandbox_snapshot_failures_total{") {
+				lines = append(lines, line)
+			}
+		}
+		t.Logf("%s/metrics %v", server.URL, lines)
+		if strings.Join(lines, "\n") != want {
+			t.Fatalf("failure samples %v, want %s", lines, want)
+		}
 	}
 }

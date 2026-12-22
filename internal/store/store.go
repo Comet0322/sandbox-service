@@ -853,16 +853,20 @@ func (s *Store) MarkSnapshotDeleting(ctx context.Context, id, client string) (bo
 	return tag.RowsAffected() == 1, nil
 }
 
-// ExpireSnapshots queues the deletion of client snapshots past their expiry.
+// Retain failures of either kind from the failure transition, independently
+// of the archive TTL or whether the sandbox still exists.
+const expiredFailure = "(state = 'Failed' AND transition_at <= now() - interval '168 hours')"
+
+// ExpireSnapshots queues expired client snapshots for deletion.
 func (s *Store) ExpireSnapshots(ctx context.Context) error {
 	_, err := s.db.Exec(ctx, `UPDATE snapshots SET state = 'Deleting', transition_at = now(), op_owner = NULL, op_until = NULL
-		WHERE kind = 'client' AND state IN ('Ready', 'Failed') AND expires_at < now()`)
+		WHERE kind = 'client' AND ((state = 'Ready' AND expires_at < now()) OR `+expiredFailure+`)`)
 	return err
 }
 
 // DeleteSnapshotRow forgets a snapshot whose object is gone.
 func (s *Store) DeleteSnapshotRow(ctx context.Context, id string) error {
-	_, err := s.db.Exec(ctx, `DELETE FROM snapshots WHERE id = $1`, id)
+	_, err := s.db.Exec(ctx, `DELETE FROM snapshots WHERE id = $1 AND (state <> 'Failed' OR `+expiredFailure+`)`, id)
 	return err
 }
 
@@ -887,8 +891,8 @@ func (s *Store) PauseSnapshotsOf(ctx context.Context, sandbox string) ([]*Snapsh
 // OrphanPauseSnapshots lists pause snapshots whose sandbox is gone or has
 // moved past them.
 func (s *Store) OrphanPauseSnapshots(ctx context.Context) ([]*Snapshot, error) {
-	rows, err := s.db.Query(ctx, `SELECT `+snapCols+` FROM snapshots sn WHERE kind = 'pause' AND state <> 'Creating'
-		AND transition_at < now() - interval '1 minute'
+	rows, err := s.db.Query(ctx, `SELECT `+snapCols+` FROM snapshots sn WHERE kind = 'pause'
+		AND ((state IN ('Ready', 'Deleting') AND transition_at < now() - interval '1 minute') OR `+expiredFailure+`)
 		AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = sn.sandbox_id AND s.state <> 'Terminated'
 			AND (coalesce(s.restore_snapshot, '') = sn.id OR s.state = ANY($1)))`, Transitional)
 	if err != nil {
