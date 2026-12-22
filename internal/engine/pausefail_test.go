@@ -325,7 +325,7 @@ runtimes:
 	req := httptest.NewRequest(http.MethodDelete, "/v1/sandboxes/"+sb.ID, nil)
 	req.Header.Set("OPEN-SANDBOX-API-KEY", "client-a-key-0123456789")
 	rec := httptest.NewRecorder()
-	api.New(cfg, rts, st, keys, obj, e, log).Handler().ServeHTTP(rec, req)
+	api.New(cfg, rts, st, keys, obj, e, nil, log).Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("terminate: %d %s", rec.Code, rec.Body)
 	}
