@@ -4,6 +4,19 @@ A release is an annotated git tag `vX.Y.Z` on `main` and three images with
 the same tag. Do every step, in order, on the commit you will tag; a step that
 fails stops the release. Versions follow semver as `CHANGELOG.md` describes.
 
+## v0.6.0 release checks
+
+Follow the [upgrade instructions](DEPLOYMENT.md#upgrading-to-v060) and
+[release notes](../CHANGELOG.md#v060---2026-12-22). Verify the rolling
+upgrade from v0.5.1 separately from the `Recreate` requirement for
+v0.5.0 and earlier. Check the inventory against stable Kubernetes samples
+in two namespaces, including unassigned Pods, replacement and a failed
+list. Record the service and client commits used for the check.
+
+The execd pin and build images change in this release. Scan all three
+candidate images with Trivy before tagging. Use scratch image names for
+the checks. Recheck the images built from the tag before pushing them.
+
 ## 1. Code checks
 
 As a non-root user, from the repository root:

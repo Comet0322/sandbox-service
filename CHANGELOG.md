@@ -24,6 +24,8 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+## [v0.6.0] - 2026-12-22
+
 ### Added
 
 - `GET /v1/live-pods` lists the authenticated client's live Pod UIDs by
@@ -44,6 +46,17 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 - Use distroless static Debian 13 nonroot for the service and proxy to pick
   up certificate and time zone updates. Apply Alpine 3.22 package upgrades
   when building execd to include BusyBox, OpenSSL and zlib fixes.
+
+### Deployment and compatibility
+
+- No migration. From v0.5.1 use the default rolling update. Set all three
+  images to v0.6.0 and increment `runtimes_version` for the new execd image.
+  From v0.5.0 or earlier, use `Recreate` for control and follow the
+  [upgrade steps](docs/DEPLOYMENT.md#upgrading-to-v060).
+- OpenSandbox lifecycle spec 0.1.0, Python SDK `opensandbox==1.3.0` and
+  Go SDK `github.com/alibaba/OpenSandbox/sdks/sandbox/go v1.3.0`.
+  The inventory is a service extension. Existing clients need no changes.
+  Upgrade the service before relying on inventory reads.
 
 ## [v0.5.1] - 2026-12-10
 
@@ -519,7 +532,8 @@ its decisions recorded and execd on the latest security fork.
   call (`test/sdk`).
 - OMA's OpenSandbox adapter at OMA `b51ca89` (`test/oma`).
 
-[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.6.0...HEAD
+[v0.6.0]: https://github.com/Comet0322/sandbox-service/compare/v0.5.1...v0.6.0
 [v0.5.1]: https://github.com/Comet0322/sandbox-service/compare/v0.5.0...v0.5.1
 [v0.5.0]: https://github.com/Comet0322/sandbox-service/compare/v0.4.0...v0.5.0
 [v0.4.0]: https://github.com/Comet0322/sandbox-service/compare/v0.3.0...v0.4.0

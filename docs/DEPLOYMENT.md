@@ -26,13 +26,13 @@ Build from a release tag (see [CHANGELOG.md](../CHANGELOG.md)); all three
 images carry the release's version as their tag:
 
 ```bash
-git checkout v0.4.0
-docker build -t registry.example.internal/sandbox-service:v0.4.0 .
-docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.4.0 .
-docker build -f Dockerfile.egress-proxy -t registry.example.internal/egress-proxy:v0.4.0 .
-docker push registry.example.internal/sandbox-service:v0.4.0
-docker push registry.example.internal/sandbox-execd:v0.4.0
-docker push registry.example.internal/egress-proxy:v0.4.0
+git checkout v0.6.0
+docker build -t registry.example.internal/sandbox-service:v0.6.0 .
+docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.6.0 .
+docker build -f Dockerfile.egress-proxy -t registry.example.internal/egress-proxy:v0.6.0 .
+docker push registry.example.internal/sandbox-service:v0.6.0
+docker push registry.example.internal/sandbox-execd:v0.6.0
+docker push registry.example.internal/egress-proxy:v0.6.0
 ```
 
 Image tags:
@@ -183,7 +183,27 @@ time and never has fewer ready replicas than it should (`RollingUpdate`,
 `maxSurge: 1`, `maxUnavailable: 0`): the API stays up, and every replica,
 old or new, runs the runtime set stored in Postgres, so warm pools move
 once ([ADR 0005](adr/0005-warm-pool-runtime-settings-in-postgres.md)).
-This holds from v0.2.0 on.
+Use this strategy only when the versions can run together.
+
+### Upgrading to v0.6.0
+
+Set the service, egress proxy and execd image tags to v0.6.0. Changing
+`execd.image` requires a higher `runtimes_version` (see
+[Changing runtimes](#changing-runtimes-and-rolling-out)). There is no new
+migration or RBAC requirement for the inventory.
+
+- **From v0.5.1**, use the default rolling update.
+- **From v0.5.0 or earlier**, use `Recreate` for control. Preserve the
+  earlier [upgrade requirements](../CHANGELOG.md), including namespace
+  and proxy changes for v0.4.0 and an explicit `execd` mode on every
+  runtime for v0.5.0. Old and new control replicas cannot safely share a
+  restore across the v0.5.1 boundary. Upgrade control and execd together,
+  then render and apply the sandbox namespaces without `OBJECT_STORE_*`.
+  Keep the old object-store egress until the old control replicas stop.
+
+Wait for the rollout and verify that the runtime set is current on every
+replica before enabling clients that depend on [live Pod inventory](#live-pod-inventory).
+During a mixed rollout, older replicas return 501 for this extension.
 
 ### Upgrading from v0.3.0
 
@@ -396,7 +416,10 @@ A claim becomes visible only once the sandbox records it.
 
 `observedAt` is the UTC start of the read. One database query precedes a
 fresh Kubernetes list per namespace with assignments. Each list has its
-own observation time. Changes between reads can show up on the next poll.
+own observation time. An assignment that changes after
+the database query can leave the previous UID visible or the replacement
+absent until the next poll. A start retry can reuse a generation. Count
+UIDs within one response and never combine successive samples.
 The service matches namespace, generated name, instance, role, runtime and
 template hash. It reads the UID from Kubernetes and stores no historical
 UID to detect external recreation with identical name and labels.
