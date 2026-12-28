@@ -160,6 +160,7 @@ type Sandbox struct {
 	RenewalPolicy   *RenewalPolicy
 	RestoreSnapshot string
 	Generation      int
+	Revision        int64
 	Pod             string
 	Namespace       string
 	PodIP           string
@@ -192,7 +193,7 @@ type WorkloadImage struct {
 const sandboxCols = `id, client, runtime, state, reason, message, metadata, env_sealed, idle_policy,
 	renewal_policy, coalesce(restore_snapshot, ''), generation, coalesce(pod, ''), coalesce(namespace, ''),
 	coalesce(pod_ip, ''), attempts, auto_pause, created_at, expires_at, paused_at, transition_at,
-	last_activity_at, renewed_at, ended_at, egress_domains, image`
+	last_activity_at, renewed_at, ended_at, egress_domains, image, revision`
 
 func scanSandbox(row pgx.Row) (*Sandbox, error) {
 	var sb Sandbox
@@ -200,7 +201,7 @@ func scanSandbox(row pgx.Row) (*Sandbox, error) {
 	err := row.Scan(&sb.ID, &sb.Client, &sb.Runtime, &sb.State, &sb.Reason, &sb.Message, &meta, &sb.EnvSealed,
 		&idle, &renew, &sb.RestoreSnapshot, &sb.Generation, &sb.Pod, &sb.Namespace, &sb.PodIP, &sb.Attempts,
 		&sb.AutoPause, &sb.CreatedAt, &sb.ExpiresAt, &sb.PausedAt, &sb.TransitionAt, &sb.LastActivityAt,
-		&sb.RenewedAt, &sb.EndedAt, &egress, &image)
+		&sb.RenewedAt, &sb.EndedAt, &egress, &image, &sb.Revision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -251,15 +252,7 @@ func (s *Store) InsertSandbox(ctx context.Context, sb *Sandbox, idemKey string) 
 				return err
 			}
 		}
-		meta, _ := json.Marshal(sb.Metadata)
-		egress, _ := json.Marshal(append([]string{}, sb.EgressDomains...))
-		_, err := tx.Exec(ctx, `INSERT INTO sandboxes (id, client, runtime, state, reason, message, metadata, env_sealed,
-			idle_policy, renewal_policy, restore_snapshot, generation, created_at, expires_at, transition_at, last_activity_at,
-			egress_domains, image)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,nullif($11,''),0,$12,$13,$12,$12,$14,$15)`,
-			sb.ID, sb.Client, sb.Runtime, sb.State, sb.Reason, sb.Message, meta, sb.EnvSealed,
-			jsonOrNil(sb.IdlePolicy, sb.IdlePolicy == nil), jsonOrNil(sb.RenewalPolicy, sb.RenewalPolicy == nil),
-			sb.RestoreSnapshot, sb.CreatedAt, sb.ExpiresAt, egress, jsonOrNil(sb.Image, sb.Image == nil))
+		err := insertSandbox(ctx, tx, sb)
 		if err != nil {
 			return err
 		}
@@ -278,6 +271,18 @@ func (s *Store) InsertSandbox(ctx context.Context, sb *Sandbox, idemKey string) 
 		return s.InsertSandbox(ctx, sb, idemKey)
 	}
 	return out, err
+}
+
+func insertSandbox(ctx context.Context, tx pgx.Tx, sb *Sandbox) error {
+	meta, _ := json.Marshal(sb.Metadata)
+	egress, _ := json.Marshal(append([]string{}, sb.EgressDomains...))
+	return tx.QueryRow(ctx, `INSERT INTO sandboxes (id, client, runtime, state, reason, message, metadata, env_sealed,
+			idle_policy, renewal_policy, restore_snapshot, generation, created_at, expires_at, transition_at, last_activity_at,
+			egress_domains, image)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,nullif($11,''),0,$12,$13,$12,$12,$14,$15) RETURNING revision`,
+		sb.ID, sb.Client, sb.Runtime, sb.State, sb.Reason, sb.Message, meta, sb.EnvSealed,
+		jsonOrNil(sb.IdlePolicy, sb.IdlePolicy == nil), jsonOrNil(sb.RenewalPolicy, sb.RenewalPolicy == nil),
+		sb.RestoreSnapshot, sb.CreatedAt, sb.ExpiresAt, egress, jsonOrNil(sb.Image, sb.Image == nil)).Scan(&sb.Revision)
 }
 
 // GetSandbox reads a sandbox; with client set, only that client's.
@@ -394,21 +399,25 @@ func (s *Store) PatchMetadata(ctx context.Context, id, client string, patch map[
 		if err != nil {
 			return err
 		}
-		for k, v := range patch {
-			if v == nil {
-				delete(sb.Metadata, k)
-			} else {
-				sb.Metadata[k] = *v
-			}
-		}
-		b, _ := json.Marshal(sb.Metadata)
-		if _, err := tx.Exec(ctx, `UPDATE sandboxes SET metadata = $2 WHERE id = $1`, id, b); err != nil {
-			return err
-		}
 		out = sb
-		return nil
+		return patchMetadata(ctx, tx, sb, patch)
 	})
 	return out, err
+}
+
+func patchMetadata(ctx context.Context, tx pgx.Tx, sb *Sandbox, patch map[string]*string) error {
+	for k, v := range patch {
+		if v == nil {
+			delete(sb.Metadata, k)
+		} else {
+			sb.Metadata[k] = *v
+		}
+	}
+	b, _ := json.Marshal(sb.Metadata)
+	if _, err := tx.Exec(ctx, `UPDATE sandboxes SET metadata = $2 WHERE id = $1`, sb.ID, b); err != nil {
+		return err
+	}
+	return nil
 }
 
 // Transition moves a sandbox from one of from to to, releasing any lease;
@@ -498,13 +507,13 @@ func (s *Store) SaveOp(ctx context.Context, sb *Sandbox, owner string, release b
 		transition_at = CASE WHEN state <> $2 THEN now() ELSE transition_at END,
 		state = $2, reason = $3, message = $4, restore_snapshot = nullif($5, ''), generation = $6,
 		pod = nullif($7, ''), namespace = nullif($8, ''), pod_ip = nullif($9, ''), attempts = $10,
-		paused_at = $11, ended_at = $12, expires_at = $13,
+		paused_at = $11, ended_at = $12,
 		last_activity_at = CASE WHEN $2 = 'Running' AND state <> 'Running' THEN now() ELSE last_activity_at END,
-		op_owner = CASE WHEN $14 THEN NULL ELSE op_owner END,
-		op_until = CASE WHEN $14 THEN NULL ELSE op_until END
-		WHERE id = $1 AND op_owner = $15`,
+		op_owner = CASE WHEN $13 THEN NULL ELSE op_owner END,
+		op_until = CASE WHEN $13 THEN NULL ELSE op_until END
+		WHERE id = $1 AND op_owner = $14`,
 		sb.ID, sb.State, sb.Reason, sb.Message, sb.RestoreSnapshot, sb.Generation, sb.Pod, sb.Namespace, sb.PodIP,
-		sb.Attempts, sb.PausedAt, sb.EndedAt, sb.ExpiresAt, release, owner)
+		sb.Attempts, sb.PausedAt, sb.EndedAt, release, owner)
 	if err != nil {
 		return err
 	}

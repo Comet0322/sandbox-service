@@ -217,9 +217,11 @@ type Namespace struct {
 }
 
 type Client struct {
-	KeyFile        string   `json:"key_file"`
-	Runtimes       []string `json:"runtimes"`
-	DefaultRuntime string   `json:"default_runtime"`
+	// LifecycleScopeKey requires fenced sandbox mutations scoped by this metadata key.
+	LifecycleScopeKey string   `json:"lifecycle_scope_key"`
+	KeyFile           string   `json:"key_file"`
+	Runtimes          []string `json:"runtimes"`
+	DefaultRuntime    string   `json:"default_runtime"`
 	// Resolver marks a client that may only resolve a pod's address to its
 	// sandbox (GET /v1/resolve), for a gateway that identifies sandboxes by
 	// their network identity. It has no runtimes and no other endpoint.
@@ -659,6 +661,9 @@ func (c *Config) load() error {
 			return fmt.Errorf("clients %s and %s share a key", other, name)
 		}
 		seen[cl.KeyHash] = name
+		if len(cl.LifecycleScopeKey) > 253 || strings.TrimSpace(cl.LifecycleScopeKey) != cl.LifecycleScopeKey || (cl.Resolver && cl.LifecycleScopeKey != "") {
+			return fmt.Errorf("client %s: invalid lifecycle_scope_key", name)
+		}
 		if cl.Resolver {
 			if len(cl.Runtimes) > 0 || cl.DefaultRuntime != "" {
 				return fmt.Errorf("client %s: a resolver has no runtimes", name)

@@ -70,15 +70,10 @@ func New(cfg *config.Config, rts *runtimes.Source, st *store.Store, keys *secret
 // Handler routes /v1.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/sandboxes", s.auth(s.create))
+	s.lifecycle(mux)
 	mux.HandleFunc("GET /v1/sandboxes", s.auth(s.list))
 	mux.HandleFunc("GET /v1/live-pods", s.auth(s.livePods))
 	mux.HandleFunc("GET /v1/sandboxes/{id}", s.auth(s.get))
-	mux.HandleFunc("DELETE /v1/sandboxes/{id}", s.auth(s.delete))
-	mux.HandleFunc("PATCH /v1/sandboxes/{id}/metadata", s.auth(s.patchMetadata))
-	mux.HandleFunc("POST /v1/sandboxes/{id}/pause", s.auth(s.pause))
-	mux.HandleFunc("POST /v1/sandboxes/{id}/resume", s.auth(s.resume))
-	mux.HandleFunc("POST /v1/sandboxes/{id}/renew-expiration", s.auth(s.renew))
 	mux.HandleFunc("GET /v1/sandboxes/{id}/endpoints/{port}", s.auth(s.endpoint))
 	mux.HandleFunc("POST /v1/sandboxes/{id}/snapshots", s.auth(s.createSnapshot))
 	mux.HandleFunc("GET /v1/snapshots", s.auth(s.listSnapshots))
@@ -175,7 +170,7 @@ func (s *Server) sandboxJSON(sb *store.Sandbox, withCredential bool) sandboxJSON
 		ID:         sb.ID,
 		Status:     status{State: sb.State, Reason: sb.Reason, Message: sb.Message, LastTransitionAt: ts(sb.TransitionAt)},
 		Metadata:   sb.Metadata,
-		Extensions: map[string]string{"runtime": sb.Runtime, "generation": strconv.Itoa(sb.Generation)},
+		Extensions: map[string]string{"runtime": sb.Runtime, "generation": strconv.Itoa(sb.Generation), "revision": strconv.FormatInt(sb.Revision, 10)},
 		Entrypoint: []string{},
 		CreatedAt:  ts(sb.CreatedAt),
 	}
@@ -300,6 +295,9 @@ func writeErr(w http.ResponseWriter, code int, kind, msg string) {
 }
 
 func (s *Server) internal(w http.ResponseWriter, what string, err error) {
+	if lifecycleError(w, err) {
+		return
+	}
 	s.log.Error("api error", "what", what, "error", err.Error())
 	writeErr(w, http.StatusInternalServerError, "INTERNAL", what+" failed")
 }
@@ -343,7 +341,7 @@ func present(raw json.RawMessage) bool {
 	return t != "" && t != "null" && t != "[]" && t != "{}"
 }
 
-func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, cl *config.Client) {
+func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, cl *config.Client, f *store.Fence) {
 	var req createRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "the body is not a create request: "+err.Error())
@@ -496,7 +494,17 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 		}
 		sb.EnvSealed = sealed
 	}
-	got, err := s.st.InsertSandbox(r.Context(), sb, r.Header.Get("Idempotency-Key"))
+	var got *store.Sandbox
+	if f != nil {
+		key := singleHeader(r, "Idempotency-Key")
+		if !f.Matches(sb) || key == "" || len(key) > 256 {
+			bad("fenced create requires matching scope, runtime and an idempotency key of at most 256 bytes")
+			return
+		}
+		got, err = s.st.InsertFenced(r.Context(), *f, sb, key)
+	} else {
+		got, err = s.st.InsertSandbox(r.Context(), sb, r.Header.Get("Idempotency-Key"))
+	}
 	if err != nil {
 		s.internal(w, "record the sandbox", err)
 		return
@@ -741,9 +749,13 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request, client string, _ *
 	writeJSON(w, http.StatusOK, listSandboxesJSON{Items: items, Pagination: pages(page, size, total)})
 }
 
-func (s *Server) delete(w http.ResponseWriter, r *http.Request, client string, _ *config.Client) {
+func (s *Server) delete(w http.ResponseWriter, r *http.Request, client string, _ *config.Client, f *store.Fence) {
 	sb, ok := s.load(w, r, client)
 	if !ok {
+		return
+	}
+	if f != nil {
+		s.transition(w, r, f, sb, store.Stopping)
 		return
 	}
 	if sb.State != store.Stopping {
@@ -758,13 +770,23 @@ func (s *Server) delete(w http.ResponseWriter, r *http.Request, client string, _
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) patchMetadata(w http.ResponseWriter, r *http.Request, client string, _ *config.Client) {
+func (s *Server) patchMetadata(w http.ResponseWriter, r *http.Request, client string, _ *config.Client, f *store.Fence) {
 	var patch map[string]*string
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", "the body is a JSON object of string or null values")
 		return
 	}
-	sb, err := s.st.PatchMetadata(r.Context(), r.PathValue("id"), client, patch)
+	var sb *store.Sandbox
+	var err error
+	if f != nil {
+		if _, ok := patch[f.ScopeKey]; ok {
+			writeErr(w, 400, "INVALID_REQUEST", "lifecycle scope is immutable")
+			return
+		}
+		sb, err = s.st.FencedMetadata(r.Context(), *f, r.PathValue("id"), patch)
+	} else {
+		sb, err = s.st.PatchMetadata(r.Context(), r.PathValue("id"), client, patch)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "sandbox not found")
 		return
@@ -778,13 +800,17 @@ func (s *Server) patchMetadata(w http.ResponseWriter, r *http.Request, client st
 
 // ---- pause, resume, renew ---------------------------------------------------
 
-func (s *Server) pause(w http.ResponseWriter, r *http.Request, client string, _ *config.Client) {
+func (s *Server) pause(w http.ResponseWriter, r *http.Request, client string, _ *config.Client, f *store.Fence) {
 	sb, ok := s.load(w, r, client)
 	if !ok {
 		return
 	}
 	if rt := s.rts.Get(sb.Runtime); rt == nil || rt.Snapshot == nil {
 		writeErr(w, http.StatusConflict, "CONFLICT", "runtime "+sb.Runtime+" keeps no snapshot, so its sandboxes cannot pause")
+		return
+	}
+	if f != nil {
+		s.transition(w, r, f, sb, store.Pausing)
 		return
 	}
 	switch sb.State {
@@ -808,9 +834,13 @@ func (s *Server) pause(w http.ResponseWriter, r *http.Request, client string, _ 
 	w.WriteHeader(http.StatusAccepted)
 }
 
-func (s *Server) resume(w http.ResponseWriter, r *http.Request, client string, _ *config.Client) {
+func (s *Server) resume(w http.ResponseWriter, r *http.Request, client string, _ *config.Client, f *store.Fence) {
 	sb, ok := s.load(w, r, client)
 	if !ok {
+		return
+	}
+	if f != nil {
+		s.transition(w, r, f, sb, store.Resuming)
 		return
 	}
 	switch sb.State {
@@ -838,7 +868,7 @@ func Resume(ctx context.Context, st *store.Store, id, client string) error {
 	return err
 }
 
-func (s *Server) renew(w http.ResponseWriter, r *http.Request, client string, _ *config.Client) {
+func (s *Server) renew(w http.ResponseWriter, r *http.Request, client string, _ *config.Client, f *store.Fence) {
 	sb, ok := s.load(w, r, client)
 	if !ok {
 		return
@@ -865,7 +895,11 @@ func (s *Server) renew(w http.ResponseWriter, r *http.Request, client string, _ 
 		writeErr(w, http.StatusBadRequest, "INVALID_REQUEST", fmt.Sprintf("expiresAt is more than the runtime's maximum of %s away", rt.ExpiryMax()))
 		return
 	}
-	ok, err = s.st.SetExpiry(r.Context(), sb.ID, client, at)
+	if f != nil {
+		at, ok, err = s.st.FencedExpiry(r.Context(), *f, sb.ID, at)
+	} else {
+		ok, err = s.st.SetExpiry(r.Context(), sb.ID, client, at)
+	}
 	if err != nil {
 		s.internal(w, "renew", err)
 		return

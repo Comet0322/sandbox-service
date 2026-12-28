@@ -261,7 +261,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (g *Gateway) wake(w http.ResponseWriter, r *http.Request, sb *store.Sandbox) (*store.Sandbox, bool) {
 	// A sandbox already resuming is waited for; a paused one is woken only
 	// when its idle policy allows it.
-	if sb.State == store.Paused && !sb.IdlePolicy.Wakes() {
+	cl := g.cfg.Clients[sb.Client]
+	canWake := func(cur *store.Sandbox) bool {
+		return cl != nil && cl.LifecycleScopeKey == "" && cur.IdlePolicy.Wakes()
+	}
+	if sb.State == store.Paused && !canWake(sb) {
 		g.m.Wake("refused")
 		fail(w, http.StatusServiceUnavailable, "PAUSED", "the sandbox is paused; resume it through the lifecycle API")
 		return nil, false
@@ -333,7 +337,7 @@ func (g *Gateway) wake(w http.ResponseWriter, r *http.Request, sb *store.Sandbox
 				fail(w, http.StatusServiceUnavailable, "WAKE_FAILED", "the sandbox could not wake: "+cur.Message)
 				return nil, false
 			}
-			if !cur.IdlePolicy.Wakes() {
+			if !canWake(cur) {
 				g.m.Wake("refused")
 				fail(w, http.StatusServiceUnavailable, "PAUSED", "the sandbox is paused; resume it through the lifecycle API")
 				return nil, false
