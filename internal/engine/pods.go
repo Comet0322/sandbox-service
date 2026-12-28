@@ -512,7 +512,7 @@ func (e *Engine) reconcilePod(ctx context.Context, p *store.Pod) {
 		if gone {
 			e.m.PodFailure(string(f.Kind))
 			if p.SandboxID != "" {
-				if ok, _ := e.st.FailRunning(ctx, p.SandboxID, p.Generation, ReasonPodLost, f.What); ok {
+				if e.failLost(ctx, p.SandboxID, p.Name, p.Generation, f.What) {
 					e.audit("sandbox failed", "sandbox", p.SandboxID, "pod", p.Name, "reason", f.What)
 				}
 			}
@@ -527,6 +527,20 @@ func (e *Engine) reconcilePod(ctx context.Context, p *store.Pod) {
 			}
 		}
 	}
+}
+
+// Reconciliation can race a new attempt in the same generation. Check
+// the exact assignment before publishing Failed or requesting deletion.
+func (e *Engine) failLost(ctx context.Context, id, pod string, generation int, msg string) bool {
+	sb, err := e.st.GetSandbox(ctx, id, "")
+	if err != nil || sb.State != store.Running || sb.Generation != generation || sb.Pod != pod {
+		return false
+	}
+	if e.fenced(sb) && e.retire(ctx, sb, msg) != nil {
+		return false
+	}
+	ok, _ := e.st.FailRunning(ctx, id, generation, ReasonPodLost, msg)
+	return ok
 }
 
 func inFlight(state string) bool {

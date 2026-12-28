@@ -264,6 +264,21 @@ func (c *Client) Delete(ctx context.Context, ns, name string) error {
 	return err
 }
 
+// PodAbsent uses a current, namespaced read. A watch miss, an API error or
+// a deletion timestamp cannot establish that the assigned Pod is gone.
+func (c *Client) PodAbsent(ctx context.Context, ns, name string) (bool, error) {
+	if ns == "" || c.listers[ns] == nil || name == "" {
+		return false, fmt.Errorf("invalid pod or namespace outside service scope")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := c.cs.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	return false, err
+}
+
 // PodSpec is what one pod needs beyond its runtime.
 type PodSpec struct {
 	Name      string

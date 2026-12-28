@@ -39,6 +39,12 @@ func (e *Engine) work(parent context.Context, sb *store.Sandbox) {
 	var err error
 	switch {
 	case rt == nil && sb.State != store.Stopping:
+		if e.fenced(sb) && sb.Pod != "" {
+			if err = e.retire(ctx, sb, "runtime removed"); err != nil {
+				break
+			}
+			sb.Pod, sb.Namespace, sb.PodIP = "", "", ""
+		}
 		sb.State, sb.Reason, sb.Message = store.Failed, ReasonRuntimeGone, "the runtime "+sb.Runtime+" is no longer configured"
 		err = e.st.SaveOp(ctx, sb, sb.Lease, true)
 	case sb.State == store.Pending:
@@ -49,6 +55,11 @@ func (e *Engine) work(parent context.Context, sb *store.Sandbox) {
 		err = e.pause(ctx, sb, rt)
 	case sb.State == store.Stopping:
 		err = e.stop(ctx, sb)
+	}
+	if errors.Is(err, errPodPresent) {
+		// Leave the durable assignment for a later claim without occupying a worker.
+		_, _ = e.st.ExtendOp(ctx, sb.ID, sb.Lease, time.Second)
+		return
 	}
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, store.ErrLostLease) {
 		e.log.Warn("operation failed; another attempt follows", "sandbox", sb.ID, "state", sb.State, "error", err.Error())
@@ -127,7 +138,13 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		}
 		p, err := e.st.GetPod(ctx, sb.Pod)
 		if errors.Is(err, store.ErrNotFound) || (err == nil && p.Phase == store.PodDeleting) {
-			// The pod failed to start; the reconciler deleted it.
+			// The pod failed to start. The watch can lose the pod row
+			// before a finalizer lets Kubernetes remove the Pod.
+			if e.fenced(sb) {
+				if err := e.retire(ctx, sb, "start failed"); err != nil {
+					return err
+				}
+			}
 			why := "the pod failed"
 			if p != nil && p.Reason != "" {
 				why = p.Reason
@@ -160,7 +177,9 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		if err := e.bind(ctx, sb, p); err != nil {
 			e.log.Warn("bind failed", "sandbox", sb.ID, "pod", p.Name, "error", err.Error())
 			if time.Now().After(deadline) {
-				_ = e.deletePod(ctx, p.Namespace, p.Name, "bind failed")
+				if retireErr := e.retire(ctx, sb, "bind failed"); retireErr != nil && e.fenced(sb) {
+					return retireErr
+				}
 				sb.Attempts++
 				sb.Pod, sb.Namespace, sb.PodIP = "", "", ""
 				if sb.Attempts >= maxAttempts {
@@ -195,7 +214,9 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 // back to Paused with the reason so it may be tried again.
 func (e *Engine) giveUp(ctx context.Context, sb *store.Sandbox, resume bool, reason, msg string) error {
 	if sb.Pod != "" {
-		_ = e.deletePod(ctx, sb.Namespace, sb.Pod, msg)
+		if err := e.retire(ctx, sb, msg); err != nil && e.fenced(sb) {
+			return err
+		}
 	}
 	sb.Pod, sb.Namespace, sb.PodIP, sb.Attempts = "", "", "", 0
 	sb.Reason, sb.Message = reason, msg
@@ -261,7 +282,9 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		return e.st.SaveOp(ctx, sb, sb.Lease, true)
 	}
 	fail := func(reason, msg string) error {
-		_ = e.deletePod(ctx, sb.Namespace, sb.Pod, msg)
+		if err := e.retire(ctx, sb, msg); err != nil && e.fenced(sb) {
+			return err
+		}
 		sb.State, sb.Reason, sb.Message = store.Failed, reason, msg
 		sb.Pod, sb.Namespace, sb.PodIP = "", "", ""
 		return e.st.SaveOp(ctx, sb, sb.Lease, true)
@@ -369,12 +392,11 @@ func priorPause(snaps []*store.Snapshot, since time.Time) (ready *store.Snapshot
 // finishPause deletes the pod of a sandbox whose pause snapshot is ready.
 // The pod's address is cleared first, so the gateway stops forwarding.
 func (e *Engine) finishPause(ctx context.Context, sb *store.Sandbox, snapID string, size int64, took time.Duration) error {
-	pod, ns := sb.Pod, sb.Namespace
 	sb.PodIP = ""
 	if err := e.st.SaveOp(ctx, sb, sb.Lease, false); err != nil {
 		return err
 	}
-	if err := e.deletePod(ctx, ns, pod, "paused"); err != nil {
+	if err := e.retire(ctx, sb, "paused"); err != nil {
 		return err
 	}
 	now := time.Now()
@@ -403,7 +425,7 @@ func (e *Engine) activeSince(ctx context.Context, sb *store.Sandbox) bool {
 // stop deletes a sandbox's pod and its non-failed pause snapshots.
 func (e *Engine) stop(ctx context.Context, sb *store.Sandbox) error {
 	if sb.Pod != "" {
-		if err := e.deletePod(ctx, sb.Namespace, sb.Pod, "stopped"); err != nil {
+		if err := e.retire(ctx, sb, "stopped"); err != nil {
 			return err
 		}
 	}
@@ -427,6 +449,32 @@ func (e *Engine) stop(ctx context.Context, sb *store.Sandbox) error {
 	sb.Pod, sb.Namespace, sb.PodIP, sb.RestoreSnapshot = "", "", "", ""
 	e.audit("sandbox terminated", "sandbox", sb.ID, "reason", sb.Reason)
 	return e.st.SaveOp(ctx, sb, sb.Lease, true)
+}
+
+var errPodPresent = errors.New("waiting for assigned pod deletion")
+
+func (e *Engine) fenced(sb *store.Sandbox) bool {
+	cl := e.cfg.Clients[sb.Client]
+	return cl != nil && cl.LifecycleScopeKey != ""
+}
+
+// The assignment is durable before bind. Keep its namespace and unique
+// name until a current GET rules out every UID under that name, even if
+// another replica already forgot the pod row.
+func (e *Engine) retire(ctx context.Context, sb *store.Sandbox, why string) error {
+	if err := e.deletePod(ctx, sb.Namespace, sb.Pod, why); err != nil {
+		return err
+	}
+	if sb.Pod != "" && e.fenced(sb) {
+		absent, err := e.kc.PodAbsent(ctx, sb.Namespace, sb.Pod)
+		if err != nil {
+			return errors.New("cannot confirm assigned pod deletion")
+		}
+		if !absent {
+			return errPodPresent
+		}
+	}
+	return nil
 }
 
 // deletePod deletes a pod and marks its row; the reconciler forgets the row

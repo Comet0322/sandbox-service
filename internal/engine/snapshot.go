@@ -459,7 +459,7 @@ func (e *Engine) sweep(ctx context.Context) error {
 		case sb.State == store.Running && !livePods[sb.Pod] && now.Sub(sb.TransitionAt) > 30*time.Second:
 			// Running, but its pod is gone (it died while a replica moved the
 			// sandbox to Running, and the reconciler had nothing to fail).
-			if ok, _ := e.st.FailRunning(ctx, sb.ID, sb.Generation, ReasonPodLost, "the pod was lost"); ok {
+			if e.failLost(ctx, sb.ID, sb.Pod, sb.Generation, "the pod was lost") {
 				e.audit("sandbox failed", "sandbox", sb.ID, "reason", "pod lost")
 			}
 		case sb.State == store.Running && rt != nil && rt.Snapshot != nil && sb.IdlePolicy != nil && sb.IdlePolicy.IdleTimeoutSeconds > 0:
