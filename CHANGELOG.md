@@ -24,6 +24,23 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+## [v0.8.0] - 2026-12-29
+
+### Fenced lifecycle
+
+- Opt clients into scoped term barriers, conditional pause and resume,
+  revision invalidation and durable create replay. Sandbox responses add
+  `extensions.revision`. Gateway wake is disabled for opted-in clients.
+- Wait for assigned Pod disappearance before returning fenced capacity.
+  Recheck idle and expiry decisions and preserve concurrent renewals.
+  See [verification](docs/evidence/v0.8.0-lifecycle.md).
+- Migration 0007 is additive. No RBAC changes. Roll all three images from
+  v0.5.1 or later with a higher runtime version. Use `Recreate` for control
+  from v0.5.0 or earlier. Follow [activation and rollback](docs/DEPLOYMENT.md#upgrading-to-v080)
+  before enabling fenced clients. Keep migration 0007 on rollback.
+- Go 1.27.5 and execd `720eb5f959644e3358737d42894a72d1737850c0`
+  unchanged. OpenSandbox lifecycle spec 0.1.0, Python and Go SDKs 1.3.0.
+
 ## [v0.7.0] - 2026-12-22
 
 ### Snapshot failures
@@ -557,7 +574,8 @@ its decisions recorded and execd on the latest security fork.
   call (`test/sdk`).
 - OMA's OpenSandbox adapter at OMA `b51ca89` (`test/oma`).
 
-[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.8.0...HEAD
+[v0.8.0]: https://github.com/Comet0322/sandbox-service/compare/v0.7.0...v0.8.0
 [v0.7.0]: https://github.com/Comet0322/sandbox-service/compare/v0.6.0...v0.7.0
 [v0.6.0]: https://github.com/Comet0322/sandbox-service/compare/v0.5.1...v0.6.0
 [v0.5.1]: https://github.com/Comet0322/sandbox-service/compare/v0.5.0...v0.5.1

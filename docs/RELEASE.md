@@ -4,6 +4,14 @@ A release is an annotated git tag `vX.Y.Z` on `main` and three images with
 the same tag. Do every step, in order, on the commit you will tag; a step that
 fails stops the release. Versions follow semver as `CHANGELOG.md` describes.
 
+## v0.8.0 release checks
+
+Follow the [rollout](DEPLOYMENT.md#upgrading-to-v080) and repeat the
+[fencing checks](evidence/v0.8.0-lifecycle.md). Verify legacy access before
+activation, every replica after activation, barrier and replay across
+takeover, and held Pod deletion across a control restart. Check rollback
+with strict callers quiescent and migration 0007 retained.
+
 ## v0.6.0 release checks
 
 Follow the [upgrade instructions](DEPLOYMENT.md#upgrading-to-v060) and

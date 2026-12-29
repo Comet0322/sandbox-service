@@ -26,13 +26,13 @@ Build from a release tag (see [CHANGELOG.md](../CHANGELOG.md)); all three
 images carry the release's version as their tag:
 
 ```bash
-git checkout v0.7.0
-docker build -t registry.example.internal/sandbox-service:v0.7.0 .
-docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.7.0 .
-docker build -f Dockerfile.egress-proxy -t registry.example.internal/egress-proxy:v0.7.0 .
-docker push registry.example.internal/sandbox-service:v0.7.0
-docker push registry.example.internal/sandbox-execd:v0.7.0
-docker push registry.example.internal/egress-proxy:v0.7.0
+git checkout v0.8.0
+docker build -t registry.example.internal/sandbox-service:v0.8.0 .
+docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.8.0 .
+docker build -f Dockerfile.egress-proxy -t registry.example.internal/egress-proxy:v0.8.0 .
+docker push registry.example.internal/sandbox-service:v0.8.0
+docker push registry.example.internal/sandbox-execd:v0.8.0
+docker push registry.example.internal/egress-proxy:v0.8.0
 ```
 
 Image tags:
@@ -184,6 +184,48 @@ time and never has fewer ready replicas than it should (`RollingUpdate`,
 old or new, runs the runtime set stored in Postgres, so warm pools move
 once ([ADR 0005](adr/0005-warm-pool-runtime-settings-in-postgres.md)).
 Use this strategy only when the versions can run together.
+
+### Upgrading to v0.8.0
+
+Roll all three images from v0.7.0 with a higher `runtimes_version`.
+For earlier versions also follow the requirements below, including
+`Recreate` for control from v0.5.0 or earlier. Migration 0007 adds a
+revision column, trigger and two tables. Leave them installed on rollback.
+Existing clients need no configuration change. No new RBAC is required.
+
+To enable [fenced lifecycle](#fenced-lifecycle) for a client:
+
+1. Upgrade every control and gateway replica first. Keep the new setting
+   absent during this roll. Stop all writers for that client, including
+   queued deliveries and gateway traffic. Reconcile all legacy create
+   reservations, transitions and terminating assignments. Legacy keys
+   do not transfer to the fenced ledger. If delivery history is uncertain,
+   keep admission stopped and retire the old credential before proceeding.
+2. Choose one immutable metadata key, for example
+   `lifecycle_scope_key: fleet` under `clients.<name>`. Check that every
+   existing sandbox carries the correct value and runtime. Configure
+   every control and gateway identically. Wait for all earlier processes
+   and their in-flight requests to finish before starting strict writers.
+   Disable independent idle policies if only the leader should pause.
+3. Use one persistent leadership database per client and scope across
+   all its runtimes. Terms must increase on every takeover. Retry the same
+   term only for the same leader. Require a successful barrier on every
+   replica, then take inventory and reconcile before spending capacity.
+   A single success behind a load balancer cannot prove rollout completion.
+
+To disable fencing or roll back, stop admission, advance the barrier
+with a fresh term, settle outstanding reservations and drain all writers
+and gateway traffic. Remove the setting everywhere before using legacy
+writers. Restore previous image tags with a higher runtime version.
+Keep both ledgers and never reuse a create key or reset a scope term.
+Do not run migration 0007 down.
+
+After a restore, isolate the old writers and revoke old credentials.
+Restore the service and leadership records consistently. Reconcile actual
+Pods, sandbox rows and outstanding requests offline, including any keys
+or terms lost since backup. Advance beyond every term ever issued before
+adoption. If that history cannot be established, drain the old identity
+and use a new client and scope. Stay closed while any outcome is unknown.
 
 ### Upgrading to v0.7.0
 
@@ -441,6 +483,62 @@ A successful empty read has `"pods":[]`. A failed database or Kubernetes
 read returns 503 without partial results. Treat errors, including 501 from
 older replicas, as unavailable. Keep the last good sample marked stale
 or show unknown until the next successful read.
+
+## Fenced lifecycle
+
+This optional extension uses the same authentication, bodies and success
+codes as the corresponding lifecycle operations. Reads stay on their
+original paths. Sandbox responses include a positive decimal string in
+`extensions.revision`. Scope is a routing constraint within an authenticated
+client. Keep separate credentials for separate trust domains.
+
+For a client with `lifecycle_scope_key`, ordinary create, pause, resume,
+delete, metadata patch and renew return 403 `FENCE_REQUIRED`. Gateway
+traffic cannot wake its paused sandboxes. Clients without that setting
+retain ordinary behavior and get 403 `FENCE_DISABLED` on fenced routes.
+Earlier servers return 501. Never fall back after an unsuccessful barrier.
+
+Send `X-Sandbox-Scope` (the exact nonempty metadata value, at most 1024
+bytes) and `X-Sandbox-Term` (positive decimal int64) on every fenced
+request. Use header-safe values. Send `X-Sandbox-Runtime` on every mutation
+except the barrier. It must match the allowed runtime and the sandbox.
+The scope metadata key cannot be patched.
+
+| Request under `/v1/fenced` | Additional requirements and outcome |
+| --- | --- |
+| `POST /barrier` | Empty body. A higher or equal term returns 204. A lower term returns 412 `STALE_TERM`. |
+| `POST /sandboxes` | Matching scope metadata and `Idempotency-Key` (1–256 bytes). Returns 202 for the original ID, or 410 `CREATE_GONE` after termination or purge. |
+| `POST /sandboxes/{id}/pause` | `X-Sandbox-Revision` from Running. Returns 202. |
+| `POST /sandboxes/{id}/resume` | `X-Sandbox-Revision` from Paused. Returns 202. |
+| `POST /sandboxes/{id}/invalidate` | Empty body and `X-Sandbox-Revision`. Advances only the revision and returns 204. |
+| `DELETE /sandboxes/{id}` | Returns 204 when stopping is requested. Continue counting the sandbox. |
+| `PATCH /sandboxes/{id}/metadata` | Returns 200. Serialize patches within a term. |
+| `POST /sandboxes/{id}/renew-expiration` | Returns 200 with the resulting expiry. Fenced renewals only extend it. |
+
+A write needs the exact current term through commit. On 412 `STALE_TERM`,
+stop writing. On 412 `STALE_REVISION`, refetch and reconcile the intended
+operation. Never substitute a new revision into an old decision. Every
+state or generation change advances revision, including failed work.
+
+Reserve capacity before sending create or resume. Keep the reservation on
+timeouts and ambiguous responses. Replay the identical create with the same
+key until resolved. A key is permanent per client, scope and runtime.
+The ledger stores IDs and keys, grows with distinct creates and survives
+the ordinary one-day cleanup. Use random, non-secret keys. The first
+request wins even if a later body differs. Before abandoning a same-term
+pause or resume, invalidate its original revision and refetch. A higher
+term barrier revokes all older terms before inventory. An equal term
+retry cannot revoke another same-term request.
+
+Count Pending, Resuming, Running, Pausing and Stopping. Only release after
+reconciling uncertainty and confirming Paused, Failed or termination for
+the same identity. Control retains the assigned namespace and Pod name
+until a current Kubernetes GET confirms absence, including on retry or
+restart. Finalizers and read failures delay release. The display inventory
+excludes terminating Pods. This guarantee covers assigned workloads.
+Unassigned warm Pods, orphan objects from ambiguous Kubernetes creates
+before assignment and processes on nodes after forced deletion are outside
+it. See [ADR 0006](adr/0006-fenced-lifecycle.md).
 
 ## API compatibility
 
