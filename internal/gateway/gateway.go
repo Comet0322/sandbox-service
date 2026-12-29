@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -48,7 +49,7 @@ type Gateway struct {
 	keys *secret.Keys
 	m    *metrics.Metrics
 	log  *slog.Logger
-	tr   *http.Transport
+	tr   http.RoundTripper
 
 	mu       sync.Mutex
 	cache    map[string]cached
@@ -223,6 +224,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "NOT_FOUND", "port not open")
 		return
 	}
+	parked := sb.State != store.Running
 	switch sb.State {
 	case store.Running:
 	case store.Pausing:
@@ -230,7 +232,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// write now would be lost with the pod. An automatic pause gives
 		// way to traffic before the stop: record it now; the request waits
 		// for Running again, or for the pause and then a wake if allowed.
-		if sb.AutoPause {
+		if sb.AutoPause && routable(sb.PodIP) {
 			_ = g.st.RecordActivity(r.Context(), map[string]time.Time{sb.ID: time.Now()})
 		}
 		if sb, ok = g.wake(w, r, sb); !ok {
@@ -250,10 +252,28 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "NOT_FOUND", "the sandbox is "+sb.State)
 		return
 	}
+	// Both direct and parked requests can observe Running during Pod
+	// retirement. Never pass an empty host to the transport or renew it.
+	if !routable(sb.PodIP) {
+		if parked {
+			g.m.Wake("rejected")
+		}
+		g.m.Request("pending")
+		fail(w, http.StatusServiceUnavailable, "NOT_READY", "the sandbox has no routable address")
+		return
+	}
+	if parked {
+		g.m.Wake("served")
+	}
 	g.mu.Lock()
 	g.activity[sb.ID] = time.Now()
 	g.mu.Unlock()
 	g.forward(w, r, sb, rt)
+}
+
+func routable(ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	return err == nil && addr.Zone() == "" && addr.Unmap().IsGlobalUnicast()
 }
 
 // wake resumes a paused sandbox for a request and parks the request until it
@@ -327,7 +347,6 @@ func (g *Gateway) wake(w http.ResponseWriter, r *http.Request, sb *store.Sandbox
 		}
 		switch cur.State {
 		case store.Running:
-			g.m.Wake("served")
 			return cur, true
 		case store.Paused:
 			if !asked.IsZero() && cur.Reason != "" && cur.TransitionAt.After(asked) {

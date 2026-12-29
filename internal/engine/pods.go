@@ -511,13 +511,7 @@ func (e *Engine) reconcilePod(ctx context.Context, p *store.Pod) {
 		}
 		if gone {
 			e.m.PodFailure(string(f.Kind))
-			if p.SandboxID != "" {
-				if e.failLost(ctx, p.SandboxID, p.Name, p.Generation, f.What) {
-					e.audit("sandbox failed", "sandbox", p.SandboxID, "pod", p.Name, "reason", f.What)
-				}
-			}
-			_ = e.deletePod(ctx, p.Namespace, p.Name, f.What)
-			e.Nudge()
+			e.reconcileLoss(ctx, p, f.What)
 			return
 		}
 		if p.SandboxID != "" && age > orphanGrace {
@@ -529,13 +523,29 @@ func (e *Engine) reconcilePod(ctx context.Context, p *store.Pod) {
 	}
 }
 
-// Reconciliation can race a new attempt in the same generation. Check
-// the exact assignment before publishing Failed or requesting deletion.
-func (e *Engine) failLost(ctx context.Context, id, pod string, generation int, msg string) bool {
-	sb, err := e.st.GetSandbox(ctx, id, "")
-	if err != nil || sb.State != store.Running || sb.Generation != generation || sb.Pod != pod {
-		return false
+// A fenced assignment owns its retirement. Leave the Pod and its
+// diagnosis available for the next observation if the store is unavailable
+// or a concurrent revision change prevents recording the loss.
+func (e *Engine) reconcileLoss(ctx context.Context, p *store.Pod, msg string) {
+	if p.SandboxID != "" {
+		sb, err := e.st.GetSandbox(ctx, p.SandboxID, "")
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return
+		}
+		if err == nil && sb.State == store.Running && sb.Generation == p.Generation && sb.Pod == p.Name {
+			if e.failLost(ctx, sb, msg) {
+				e.audit("sandbox failed", "sandbox", sb.ID, "pod", p.Name, "reason", msg)
+			}
+			if e.fenced(sb) {
+				return
+			}
+		}
 	}
+	_ = e.deletePod(ctx, p.Namespace, p.Name, msg)
+	e.Nudge()
+}
+
+func (e *Engine) failLost(ctx context.Context, sb *store.Sandbox, msg string) bool {
 	if e.fenced(sb) {
 		if sb.Reason == ReasonPodLost {
 			msg = sb.Message
@@ -546,7 +556,7 @@ func (e *Engine) failLost(ctx context.Context, id, pod string, generation int, m
 			return false
 		}
 	}
-	ok, _ := e.st.FailRunning(ctx, id, generation, ReasonPodLost, msg)
+	ok, _ := e.st.FailRunning(ctx, sb.ID, sb.Generation, ReasonPodLost, msg)
 	return ok
 }
 
