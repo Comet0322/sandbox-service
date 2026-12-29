@@ -456,7 +456,7 @@ func (e *Engine) sweep(ctx context.Context) error {
 			e.stopAs(ctx, sb, ReasonExpired, "the sandbox expired")
 		case sb.State == store.Paused && rt != nil && sb.PausedAt != nil && now.Sub(*sb.PausedAt) > rt.PausedTTLOr():
 			e.stopAs(ctx, sb, ReasonPausedTooLong, "the sandbox stayed paused longer than "+rt.PausedTTLOr().String())
-		case sb.State == store.Running && !livePods[sb.Pod] && now.Sub(sb.TransitionAt) > 30*time.Second:
+		case sb.State == store.Running && (sb.Reason == ReasonPodLost || (!livePods[sb.Pod] && now.Sub(sb.TransitionAt) > 30*time.Second)):
 			// Running, but its pod is gone (it died while a replica moved the
 			// sandbox to Running, and the reconciler had nothing to fail).
 			if e.failLost(ctx, sb.ID, sb.Pod, sb.Generation, "the pod was lost") {

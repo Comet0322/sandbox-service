@@ -533,6 +533,15 @@ func (s *Store) SaveOp(ctx context.Context, sb *Sandbox, owner string, release b
 	return nil
 }
 
+// RecordPodLoss preserves the first diagnosis before deleting the Pod.
+// The sandbox still occupies capacity until a later GET proves absence.
+func (s *Store) RecordPodLoss(ctx context.Context, sb *Sandbox, reason, message string) (bool, error) {
+	tag, err := s.db.Exec(ctx, `UPDATE sandboxes SET reason=$5, message=$6, pod_ip=NULL, revision=revision+1
+  WHERE id=$1 AND generation=$2 AND pod=$3 AND revision=$4 AND state='Running' AND reason<>$5`,
+		sb.ID, sb.Generation, sb.Pod, sb.Revision, reason, message)
+	return tag.RowsAffected() == 1, err
+}
+
 // FailRunning marks a running sandbox failed (its pod was lost), unless it
 // moved on meanwhile.
 func (s *Store) FailRunning(ctx context.Context, id string, generation int, reason, message string) (bool, error) {

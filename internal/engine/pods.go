@@ -536,8 +536,15 @@ func (e *Engine) failLost(ctx context.Context, id, pod string, generation int, m
 	if err != nil || sb.State != store.Running || sb.Generation != generation || sb.Pod != pod {
 		return false
 	}
-	if e.fenced(sb) && e.retire(ctx, sb, msg) != nil {
-		return false
+	if e.fenced(sb) {
+		if sb.Reason == ReasonPodLost {
+			msg = sb.Message
+		} else if ok, err := e.st.RecordPodLoss(ctx, sb, ReasonPodLost, msg); err != nil || !ok {
+			return false
+		}
+		if e.retire(ctx, sb, msg) != nil {
+			return false
+		}
 	}
 	ok, _ := e.st.FailRunning(ctx, id, generation, ReasonPodLost, msg)
 	return ok

@@ -96,3 +96,30 @@ func TestFencedRetirement(t *testing.T) {
 		})
 	}
 }
+
+func TestFencedLossKeepsDiagnosis(t *testing.T) {
+	ctx := t.Context()
+	st := retirementStore(t, store.Pending)
+	sb := claimRetirement(t, st)
+	sb.State = store.Running
+	if err := st.SaveOp(ctx, sb, sb.Lease, true); err != nil {
+		t.Fatal(err)
+	}
+	cs := fake.NewClientset()
+	cs.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("denied") })
+	const cause = "the pod ran out of memory (limit 1Gi)"
+	if retirementEngine(st, cs).failLost(ctx, sb.ID, sb.Pod, sb.Generation, cause) {
+		t.Fatal("released before absence")
+	}
+	got, err := st.GetSandbox(ctx, sb.ID, "client")
+	if err != nil || got.State != store.Running || got.Reason != ReasonPodLost || got.Message != cause || got.Pod != sb.Pod {
+		t.Fatal(got, err)
+	}
+	if !retirementEngine(st, fake.NewClientset()).failLost(ctx, sb.ID, sb.Pod, sb.Generation, "the pod was lost") {
+		t.Fatal("loss did not complete")
+	}
+	got, err = st.GetSandbox(ctx, sb.ID, "client")
+	if err != nil || got.State != store.Failed || got.Message != cause || got.Pod != "" {
+		t.Fatal(got, err)
+	}
+}

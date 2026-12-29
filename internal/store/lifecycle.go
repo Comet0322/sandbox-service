@@ -104,7 +104,7 @@ func (s *Store) FencedTransition(ctx context.Context, f Fence, id, to string) er
 		reason, message := "", ""
 		switch to {
 		case Pausing, Resuming:
-			if sb.Revision != f.Revision || (to == Pausing && sb.State != Running) || (to == Resuming && sb.State != Paused) {
+			if sb.Revision != f.Revision || (to == Pausing && (sb.State != Running || sb.Reason == "POD_LOST")) || (to == Resuming && sb.State != Paused) {
 				return ErrStaleRevision
 			}
 		case Stopping:
