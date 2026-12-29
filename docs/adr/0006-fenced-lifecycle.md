@@ -1,6 +1,9 @@
 # Fencing sandbox mutations across leadership changes
 
-Status: proposed for v0.8.0. Implementation in 2f7e94b, e821bc7 and d2c9e5d.
+Status: implemented for v0.8.0. Commits 2f7e94b, e821bc7 and d2c9e5d
+cover fencing and retirement. Commits 1b797b9 and 480ff10 preserve Pod
+loss diagnoses, retry failed writes and guard gateway routing. See the
+[verification results](../evidence/v0.8.0-lifecycle.md).
 
 A caller that budgets running sandboxes needs to know when a delayed
 request can no longer consume capacity. An HTTP error leaves the outcome
