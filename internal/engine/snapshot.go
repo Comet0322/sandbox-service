@@ -465,8 +465,8 @@ func (e *Engine) sweep(ctx context.Context) error {
 		case sb.State == store.Running && rt != nil && rt.Snapshot != nil && sb.IdlePolicy != nil && sb.IdlePolicy.IdleTimeoutSeconds > 0:
 			idle := time.Duration(sb.IdlePolicy.IdleTimeoutSeconds) * time.Second
 			if now.Sub(sb.LastActivityAt) > idle && !e.probeActive(ctx, sb) {
-				if ok, _ := e.st.Transition(ctx, sb.ID, "", []string{store.Running}, store.Pausing, ReasonIdle,
-					"paused after "+idle.String()+" without activity", true); ok {
+				if ok, _ := e.st.SweepTransition(ctx, sb, store.Pausing, ReasonIdle,
+					"paused after "+idle.String()+" without activity"); ok {
 					e.audit("auto-pause", "sandbox", sb.ID)
 					e.Nudge()
 				}
@@ -490,7 +490,7 @@ func (e *Engine) sweep(ctx context.Context) error {
 }
 
 func (e *Engine) stopAs(ctx context.Context, sb *store.Sandbox, reason, msg string) {
-	if ok, _ := e.st.Transition(ctx, sb.ID, "", []string{sb.State}, store.Stopping, reason, msg, false); ok {
+	if ok, _ := e.st.SweepTransition(ctx, sb, store.Stopping, reason, msg); ok {
 		e.audit("sandbox stopping", "sandbox", sb.ID, "reason", reason)
 		e.Nudge()
 	}

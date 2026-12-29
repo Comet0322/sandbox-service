@@ -73,7 +73,7 @@ func (s *Server) fenced(h mutation, revision, barrier bool) http.HandlerFunc {
 
 func (s *Server) barrier(w http.ResponseWriter, r *http.Request, _ string, _ *config.Client, f *store.Fence) {
 	if err := s.st.Barrier(r.Context(), *f); err != nil {
-		s.internal(w, "advance lifecycle term", err)
+		s.mutationError(w, "advance lifecycle term", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -81,7 +81,7 @@ func (s *Server) barrier(w http.ResponseWriter, r *http.Request, _ string, _ *co
 
 func (s *Server) invalidate(w http.ResponseWriter, r *http.Request, _ string, _ *config.Client, f *store.Fence) {
 	if err := s.st.Invalidate(r.Context(), *f, r.PathValue("id")); err != nil {
-		s.internal(w, "invalidate lifecycle revision", err)
+		s.mutationError(w, "invalidate lifecycle revision", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -103,7 +103,7 @@ func (s *Server) transition(w http.ResponseWriter, r *http.Request, f *store.Fen
 		}
 	}
 	if err := s.st.FencedTransition(r.Context(), *f, sb.ID, to); err != nil {
-		s.internal(w, "change lifecycle state", err)
+		s.mutationError(w, "change lifecycle state", err)
 		return
 	}
 	s.log.Info("fenced transition", "audit", true, "sandbox", sb.ID, "client", sb.Client, "state", to)
@@ -115,7 +115,7 @@ func (s *Server) transition(w http.ResponseWriter, r *http.Request, f *store.Fen
 	}
 }
 
-func lifecycleError(w http.ResponseWriter, err error) bool {
+func (s *Server) mutationError(w http.ResponseWriter, what string, err error) {
 	switch {
 	case errors.Is(err, store.ErrStaleTerm):
 		writeErr(w, 412, "STALE_TERM", "lifecycle term is not current")
@@ -126,7 +126,6 @@ func lifecycleError(w http.ResponseWriter, err error) bool {
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, 404, "NOT_FOUND", "sandbox not found")
 	default:
-		return false
+		s.internal(w, what, err)
 	}
-	return true
 }

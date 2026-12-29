@@ -68,10 +68,10 @@ func responses(s *Server) []rendered {
 	now := time.Date(2026, 12, 4, 6, 0, 0, 123456789, time.UTC)
 	exp := now.Add(time.Hour)
 	size := int64(4096)
-	running := &store.Sandbox{ID: "sbxcontract0001", Client: "e2e", Runtime: "generic", State: store.Running,
+	running := &store.Sandbox{Revision: 1, ID: "sbxcontract0001", Client: "e2e", Runtime: "generic", State: store.Running,
 		Metadata: map[string]string{"probe": "contract"}, Generation: 3, Pod: "dev-abcde", Namespace: "sbx-a",
 		CreatedAt: now, TransitionAt: now, ExpiresAt: &exp}
-	pending := &store.Sandbox{ID: "sbxcontract0001", Client: "e2e", Runtime: "generic", State: store.Pending,
+	pending := &store.Sandbox{Revision: 1, ID: "sbxcontract0001", Client: "e2e", Runtime: "generic", State: store.Pending,
 		CreatedAt: now, TransitionAt: now, ExpiresAt: &exp}
 	paused := *running
 	paused.State, paused.Pod, paused.Reason, paused.Message = store.Paused, "", "PAUSED", "paused by its client"

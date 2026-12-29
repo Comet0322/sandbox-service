@@ -25,8 +25,8 @@ type Fence struct {
 // replays of this term. A lower term can never replace a higher one.
 func (s *Store) Barrier(ctx context.Context, f Fence) error {
 	tag, err := s.db.Exec(ctx, `INSERT INTO lifecycle_terms (client, scope, term) VALUES ($1,$2,$3)
- ON CONFLICT (client, scope) DO UPDATE SET term = excluded.term
- WHERE lifecycle_terms.term <= excluded.term`, f.Client, f.Scope, f.Term)
+		ON CONFLICT (client, scope) DO UPDATE SET term = excluded.term
+		WHERE lifecycle_terms.term <= excluded.term`, f.Client, f.Scope, f.Term)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrStaleTerm
 	}
@@ -60,7 +60,7 @@ func (s *Store) InsertFenced(ctx context.Context, f Fence, sb *Sandbox, key stri
 			return ErrNotFound
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO lifecycle_creates (client, scope, runtime, request_key, sandbox_id)
- VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, f.Client, f.Scope, f.Runtime, key, sb.ID)
+			VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, f.Client, f.Scope, f.Runtime, key, sb.ID)
 		if err != nil {
 			return err
 		}
@@ -69,7 +69,7 @@ func (s *Store) InsertFenced(ctx context.Context, f Fence, sb *Sandbox, key stri
 			return insertSandbox(ctx, tx, sb)
 		}
 		out, err = scanSandbox(tx.QueryRow(ctx, `SELECT `+sandboxCols+` FROM sandboxes WHERE client=$1 AND runtime=$3
- AND id=(SELECT sandbox_id FROM lifecycle_creates WHERE client=$1 AND scope=$2 AND runtime=$3 AND request_key=$4)`, f.Client, f.Scope, f.Runtime, key))
+			AND id=(SELECT sandbox_id FROM lifecycle_creates WHERE client=$1 AND scope=$2 AND runtime=$3 AND request_key=$4)`, f.Client, f.Scope, f.Runtime, key))
 		if errors.Is(err, ErrNotFound) || (err == nil && out.State == Terminated) {
 			return ErrCreateGone
 		}
@@ -116,7 +116,7 @@ func (s *Store) FencedTransition(ctx context.Context, f Fence, id, to string) er
 			return errors.New("unsupported fenced transition")
 		}
 		_, err := tx.Exec(ctx, `UPDATE sandboxes SET state=$2, reason=$3, message=$4, auto_pause=false,
- transition_at=now(), op_owner=NULL, op_until=NULL WHERE id=$1`, id, to, reason, message)
+			transition_at=now(), op_owner=NULL, op_until=NULL WHERE id=$1`, id, to, reason, message)
 		return err
 	})
 }

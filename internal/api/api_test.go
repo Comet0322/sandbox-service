@@ -33,6 +33,8 @@ spec:
       resources:
         limits: {cpu: 500m, memory: 1Gi, ephemeral-storage: 4Gi}
         requests: {cpu: 250m, memory: 512Mi}
+      volumeMounts: [{name: home, mountPath: /home/pod}]
+  volumes: [{name: home, emptyDir: {}}]
 `
 
 // engine is the engine as the API sees it: live says whether a pod is
@@ -77,7 +79,7 @@ func newServerWith(t *testing.T, st *store.Store, runtimeYAML string, eng Engine
 	return serverWithPods(t, st, runtimeYAML, eng, nil)
 }
 
-func serverWithPods(t *testing.T, st *store.Store, runtimeYAML string, eng Engine, kc PodReader) (http.Handler, *secret.Keys) {
+func serverWithPods(t *testing.T, st *store.Store, runtimeYAML string, eng Engine, kc PodReader, configure ...func(*config.Config)) (http.Handler, *secret.Keys) {
 	t.Helper()
 	dir := t.TempDir()
 	w := func(name, content string) {
@@ -119,6 +121,9 @@ runtimes:
 	keys, err := secret.New(cfg.Secrets.Master, cfg.Secrets.Payload)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, fn := range configure {
+		fn(cfg)
 	}
 	return New(cfg, runtimes.Fixed(cfg.RuntimeSet()), st, keys, nil, eng, kc, slog.New(slog.NewTextHandler(io.Discard, nil))).Handler(), keys
 }

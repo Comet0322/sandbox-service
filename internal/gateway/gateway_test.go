@@ -3,6 +3,10 @@ package gateway
 import (
 	"net/http/httptest"
 	"testing"
+
+	"github.com/Comet0322/sandbox-service/internal/config"
+	"github.com/Comet0322/sandbox-service/internal/metrics"
+	"github.com/Comet0322/sandbox-service/internal/store"
 )
 
 func TestParseRoute(t *testing.T) {
@@ -27,5 +31,14 @@ func TestParseRoute(t *testing.T) {
 		if ok != c.ok || (ok && got != c.want) {
 			t.Errorf("%s %s: got %+v %v, want %+v %v", c.path, c.header, got, ok, c.want, c.ok)
 		}
+	}
+}
+
+func TestFencedWake(t *testing.T) {
+	g := New(&config.Config{Clients: map[string]*config.Client{"a": {LifecycleScopeKey: "owner"}}}, nil, nil, nil, metrics.New(), nil)
+	sb := &store.Sandbox{ID: "paused", Client: "a", State: store.Paused, IdlePolicy: &store.IdlePolicy{}}
+	w := httptest.NewRecorder()
+	if _, ok := g.wake(w, httptest.NewRequest("GET", "/", nil), sb); ok || w.Code != 503 {
+		t.Fatalf("unexpected wake: %d", w.Code)
 	}
 }

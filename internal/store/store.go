@@ -432,6 +432,16 @@ func (s *Store) Transition(ctx context.Context, id, client string, from []string
 	return tag.RowsAffected() == 1, nil
 }
 
+// SweepTransition applies an idle or expiry decision only to the observation
+// that prompted it. A probe may outlive a whole pause and resume cycle.
+func (s *Store) SweepTransition(ctx context.Context, sb *Sandbox, to, reason, message string) (bool, error) {
+	tag, err := s.db.Exec(ctx, `UPDATE sandboxes SET state=$2, reason=$3, message=$4, auto_pause=$5,
+  transition_at=now(), op_owner=NULL, op_until=NULL
+  WHERE id=$1 AND state=$6 AND revision=$7 AND expires_at IS NOT DISTINCT FROM $8
+  AND (NOT $5 OR last_activity_at=$9)`, sb.ID, to, reason, message, to == Pausing, sb.State, sb.Revision, sb.ExpiresAt, sb.LastActivityAt)
+	return tag.RowsAffected() == 1, err
+}
+
 // SetExpiry sets a sandbox's expiry.
 func (s *Store) SetExpiry(ctx context.Context, id, client string, at time.Time) (bool, error) {
 	tag, err := s.db.Exec(ctx, `UPDATE sandboxes SET expires_at = $3 WHERE id = $1 AND client = $2
@@ -501,7 +511,7 @@ var ErrLostLease = errors.New("store: lease lost")
 
 // SaveOp writes what a replica holding the lease changed. release ends the
 // lease (the sandbox reached a stable state). A state change sets
-// transition_at.
+// transition_at. Expiry belongs to renewals and may have changed since claim.
 func (s *Store) SaveOp(ctx context.Context, sb *Sandbox, owner string, release bool) error {
 	tag, err := s.db.Exec(ctx, `UPDATE sandboxes SET
 		transition_at = CASE WHEN state <> $2 THEN now() ELSE transition_at END,

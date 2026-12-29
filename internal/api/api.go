@@ -295,9 +295,6 @@ func writeErr(w http.ResponseWriter, code int, kind, msg string) {
 }
 
 func (s *Server) internal(w http.ResponseWriter, what string, err error) {
-	if lifecycleError(w, err) {
-		return
-	}
 	s.log.Error("api error", "what", what, "error", err.Error())
 	writeErr(w, http.StatusInternalServerError, "INTERNAL", what+" failed")
 }
@@ -506,7 +503,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, client string, c
 		got, err = s.st.InsertSandbox(r.Context(), sb, r.Header.Get("Idempotency-Key"))
 	}
 	if err != nil {
-		s.internal(w, "record the sandbox", err)
+		s.mutationError(w, "record the sandbox", err)
 		return
 	}
 	if got.ID != sb.ID && got.Client == client {
@@ -792,7 +789,7 @@ func (s *Server) patchMetadata(w http.ResponseWriter, r *http.Request, client st
 		return
 	}
 	if err != nil {
-		s.internal(w, "patch metadata", err)
+		s.mutationError(w, "patch metadata", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, s.sandboxJSON(sb, false))
@@ -901,7 +898,7 @@ func (s *Server) renew(w http.ResponseWriter, r *http.Request, client string, _ 
 		ok, err = s.st.SetExpiry(r.Context(), sb.ID, client, at)
 	}
 	if err != nil {
-		s.internal(w, "renew", err)
+		s.mutationError(w, "renew", err)
 		return
 	}
 	if !ok {
