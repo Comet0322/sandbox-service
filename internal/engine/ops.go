@@ -138,6 +138,12 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 			}
 			sb.Pod, sb.Namespace, sb.PodIP, sb.Generation = p.Name, p.Namespace, p.IP, gen
 			if err := e.st.SaveOp(ctx, sb, sb.Lease, false); err != nil {
+				// Delete may have overtaken this fresh, exclusive claim.
+				// A lost lease proves the assignment was never published.
+				// A transport error leaves that outcome unknown.
+				if errors.Is(err, store.ErrLostLease) {
+					_ = e.deletePod(ctx, p.Namespace, p.Name, "unpublished assignment")
+				}
 				return err
 			}
 			e.audit("pod assigned", "sandbox", sb.ID, "pod", p.Name, "namespace", p.Namespace, "generation", gen, "restore", restoreKey != "")
