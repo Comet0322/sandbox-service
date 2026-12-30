@@ -116,13 +116,19 @@ func (e *Engine) start(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 				}
 			}
 			if p == nil {
+				changed := e.capacityChanged()
 				p, err = e.newPod(ctx, rt, sb.ID, gen, sb.RestoreSnapshot, restoreKey, override)
 				if errors.Is(err, errNoRoom) {
 					if time.Now().After(deadline) {
 						return e.giveUp(ctx, sb, resume, ReasonNoCapacity, err.Error())
 					}
-					if err := sleep(ctx, 2*time.Second); err != nil {
-						return err
+					// Another replica may consume the deletion, or an external
+					// workload may exit outside the service's watch.
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-changed:
+					case <-time.After(500 * time.Millisecond):
 					}
 					continue
 				}

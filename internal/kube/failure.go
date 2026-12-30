@@ -45,11 +45,18 @@ type Failure struct {
 
 func (f Failure) String() string { return f.What }
 
+// Match the ResourceQuota admission message, not an arbitrary denial
+// mentioning quota (or a missing resource request).
+func quotaExceeded(message string) bool {
+	_, detail, ok := strings.Cut(message, " is forbidden: exceeded quota: ")
+	return ok && strings.Contains(detail, ", requested: ") && strings.Contains(detail, ", used: ") && strings.Contains(detail, ", limited: ")
+}
+
 // APIFailure classifies a failed Kubernetes API call.
 func APIFailure(what string, err error) Failure {
 	f := Failure{What: what + ": " + err.Error()}
 	switch {
-	case apierrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota"):
+	case apierrors.IsForbidden(err) && quotaExceeded(err.Error()):
 		f.Kind = FailQuota
 	case apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err):
 		f.Kind = FailRefused

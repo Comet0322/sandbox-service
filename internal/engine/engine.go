@@ -59,6 +59,7 @@ type Engine struct {
 	nudges []chan struct{}
 
 	mu          sync.Mutex
+	capacity    chan struct{}
 	inflight    map[string]bool
 	guard       store.GuardStatus
 	guardLogged time.Time
@@ -74,6 +75,7 @@ func New(cfg *config.Config, rts *runtimes.Source, st *store.Store, kc *kube.Cli
 		owner:    host + "-" + secret.RandomID(4),
 		health:   newHealth(cfg),
 		nudges:   []chan struct{}{make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)},
+		capacity: make(chan struct{}),
 		inflight: map[string]bool{},
 		sem:      make(chan struct{}, opConcurrency),
 	}
@@ -91,6 +93,23 @@ func (e *Engine) Nudge() {
 		default:
 		}
 	}
+}
+
+// Subscribe before placement so a release during the attempt is not lost.
+func (e *Engine) capacityChanged() <-chan struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.capacity
+}
+
+func (e *Engine) capacityReleased() {
+	e.mu.Lock()
+	if e.capacity != nil {
+		close(e.capacity)
+	}
+	e.capacity = make(chan struct{})
+	e.mu.Unlock()
+	e.Nudge()
 }
 
 // PodChanged is the watch's callback.

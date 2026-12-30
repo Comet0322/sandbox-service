@@ -214,27 +214,45 @@ func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string,
 	}
 	skip := map[string]bool{}
 	for {
-		ns, err := e.place(rt, pods, skip)
+		ns, err := e.place(rt, all, skip)
 		if err != nil {
 			return nil, err
 		}
 		p := &store.Pod{Name: e.cfg.Instance + "-" + secret.RandomID(5), Namespace: ns, Runtime: rt.Name, Hash: rt.Hash,
 			SandboxID: sandbox, Generation: gen, RestoreSnapshot: restoreSnap, Phase: store.PodStarting, CreatedAt: time.Now()}
-		if err := e.st.InsertPod(ctx, p); err != nil {
+		cap := 0
+		if c := e.cfg.Namespace(ns); c != nil {
+			cap = c.SoftCap
+		}
+		ok, err := e.st.ReservePod(ctx, p, cap, rt.Max)
+		if err != nil {
 			return nil, err
+		}
+		if !ok {
+			skip[ns] = true
+			continue
 		}
 		pd := e.kc.Render(e.cfg, rt, e.keys, kube.PodSpec{Name: p.Name, Namespace: ns, Restore: restoreKey != "", Override: override})
 		err = e.kc.Create(ctx, pd)
 		if err == nil {
+			if finishErr := e.st.FinishCreate(ctx, p, true, false); finishErr != nil {
+				e.log.Warn("pod admission release failed", "namespace", ns)
+			}
 			e.audit("pod created", "pod", p.Name, "namespace", ns, "runtime", rt.Name, "sandbox", sandbox, "restore", restoreKey != "")
 			e.m.PodCreated(rt.Name)
 			return p, nil
 		}
-		_ = e.st.DeletePodRow(ctx, p.Name)
 		f := kube.APIFailure("create pod in "+ns, err)
 		e.m.PodFailure(string(f.Kind))
 		e.log.Warn("pod create refused", "namespace", ns, "kind", f.Kind, "error", f.What)
-		if f.Kind == kube.FailQuota || apierrors.IsTooManyRequests(err) {
+		if finishErr := e.st.FinishCreate(ctx, p, false, f.Kind == kube.FailQuota); finishErr != nil {
+			return nil, finishErr
+		}
+		if f.Kind == kube.FailQuota {
+			skip[ns] = true
+			continue
+		}
+		if apierrors.IsTooManyRequests(err) {
 			e.health.setFull(ns, f.What)
 		} else {
 			e.health.failed(ns, f)
@@ -466,7 +484,14 @@ func (e *Engine) reconcilePod(ctx context.Context, p *store.Pod) {
 	switch p.Phase {
 	case store.PodDeleting:
 		if kp == nil {
-			_ = e.st.DeletePodRow(ctx, p.Name)
+			// The informer may lag a Create or miss a label change. Only
+			// a current NotFound releases capacity across replicas.
+			absent, err := e.kc.PodAbsent(ctx, p.Namespace, p.Name)
+			if err == nil && absent {
+				if released, err := e.st.ReleasePod(ctx, p); err == nil && released {
+					e.capacityReleased()
+				}
+			}
 		} else if kp.DeletionTimestamp == nil {
 			_ = e.kc.Delete(ctx, p.Namespace, p.Name)
 		}

@@ -622,7 +622,13 @@ func scanPod(row pgx.Row) (*Pod, error) {
 // InsertPod records a pod before it is created in Kubernetes, so a replica
 // that dies mid-create leaves a row the orphan sweep finds.
 func (s *Store) InsertPod(ctx context.Context, p *Pod) error {
-	_, err := s.db.Exec(ctx, `INSERT INTO pods (name, namespace, runtime, hash, sandbox_id, generation, restore_snapshot, phase, created_at)
+	return insertPod(ctx, s.db, p)
+}
+
+func insertPod(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, p *Pod) error {
+	_, err := db.Exec(ctx, `INSERT INTO pods (name, namespace, runtime, hash, sandbox_id, generation, restore_snapshot, phase, created_at)
 		VALUES ($1,$2,$3,$4,nullif($5,''),$6,nullif($7,''),$8,$9)`,
 		p.Name, p.Namespace, p.Runtime, p.Hash, p.SandboxID, p.Generation, p.RestoreSnapshot, p.Phase, p.CreatedAt)
 	return err
