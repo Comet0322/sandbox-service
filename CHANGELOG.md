@@ -24,6 +24,28 @@ Images are tagged with the version: `sandbox-service:vX.Y.Z` and
 
 ## [Unreleased]
 
+## [v0.9.0] - 2026-12-31
+
+### Pod placement
+
+- Keep terminating Pods in namespace and runtime counts. Coordinate
+  creates across control replicas and retry quota refusals on confirmed
+  release or a bounded probe. See [measurements](docs/evidence/quota-recovery.md).
+- Keep slots for uncertain Create outcomes. Verify the attempt and
+  Pod UID before retiring them. The 120-second hold on unseen Pods
+  cannot bound arbitrarily late commits. Keep Kubernetes quotas.
+- Retire lost warm claims. After a durable fenced pause, stop waiting
+  for the full grace period when a verified frozen workload entrypoint
+  already has TERM pending. Continue to wait for actual Pod removal.
+- Migrations 0008 and 0009 add a table and nullable Pod columns.
+  From all earlier releases use `Recreate` for control or an
+  equivalent non-overlapping cutover to preserve admission guarantees.
+  Leave both migrations on rollback.
+  See [deployment](docs/DEPLOYMENT.md#pod-admission-upgrade).
+  No API, client or RBAC changes.
+- Go 1.27.5 and execd `720eb5f959644e3358737d42894a72d1737850c0`
+  unchanged. OpenSandbox lifecycle spec 0.1.0, Python and Go SDKs 1.3.0.
+
 ## [v0.8.0] - 2026-12-29
 
 ### Fenced lifecycle
@@ -574,7 +596,8 @@ its decisions recorded and execd on the latest security fork.
   call (`test/sdk`).
 - OMA's OpenSandbox adapter at OMA `b51ca89` (`test/oma`).
 
-[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/Comet0322/sandbox-service/compare/v0.9.0...HEAD
+[v0.9.0]: https://github.com/Comet0322/sandbox-service/compare/v0.8.0...v0.9.0
 [v0.8.0]: https://github.com/Comet0322/sandbox-service/compare/v0.7.0...v0.8.0
 [v0.7.0]: https://github.com/Comet0322/sandbox-service/compare/v0.6.0...v0.7.0
 [v0.6.0]: https://github.com/Comet0322/sandbox-service/compare/v0.5.1...v0.6.0

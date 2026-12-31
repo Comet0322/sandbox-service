@@ -4,6 +4,14 @@ A release is an annotated git tag `vX.Y.Z` on `main` and three images with
 the same tag. Do every step, in order, on the commit you will tag; a step that
 fails stops the release. Versions follow semver as `CHANGELOG.md` describes.
 
+## v0.9.0 release checks
+
+Follow the [admission upgrade](DEPLOYMENT.md#pod-admission-upgrade).
+Repeat the [two-namespace tests](evidence/quota-recovery.md), including
+migration from v0.8.0, pending Create recovery across replica loss,
+quota release and fenced pause with restored data. Keep Kubernetes
+hard quotas and drain pending Creates before rollback.
+
 ## v0.8.0 release checks
 
 Follow the [rollout](DEPLOYMENT.md#upgrading-to-v080) and repeat the

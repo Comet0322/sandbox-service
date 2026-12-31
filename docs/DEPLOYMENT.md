@@ -26,13 +26,13 @@ Build from a release tag (see [CHANGELOG.md](../CHANGELOG.md)); all three
 images carry the release's version as their tag:
 
 ```bash
-git checkout v0.8.0
-docker build -t registry.example.internal/sandbox-service:v0.8.0 .
-docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.8.0 .
-docker build -f Dockerfile.egress-proxy -t registry.example.internal/egress-proxy:v0.8.0 .
-docker push registry.example.internal/sandbox-service:v0.8.0
-docker push registry.example.internal/sandbox-execd:v0.8.0
-docker push registry.example.internal/egress-proxy:v0.8.0
+git checkout v0.9.0
+docker build -t registry.example.internal/sandbox-service:v0.9.0 .
+docker build -f Dockerfile.execd -t registry.example.internal/sandbox-execd:v0.9.0 .
+docker build -f Dockerfile.egress-proxy -t registry.example.internal/egress-proxy:v0.9.0 .
+docker push registry.example.internal/sandbox-service:v0.9.0
+docker push registry.example.internal/sandbox-execd:v0.9.0
+docker push registry.example.internal/egress-proxy:v0.9.0
 ```
 
 Image tags:
@@ -184,6 +184,50 @@ time and never has fewer ready replicas than it should (`RollingUpdate`,
 old or new, runs the runtime set stored in Postgres, so warm pools move
 once ([ADR 0005](adr/0005-warm-pool-runtime-settings-in-postgres.md)).
 Use this strategy only when the versions can run together.
+
+### Pod admission upgrade
+
+Keep Kubernetes ResourceQuota in force. Migration 0008 creates
+`pod_admission`. Migration 0009 adds nullable `create_attempt`,
+`observed_uid` and `confirm_after` columns to `pods`. The first new
+process applies both under the migration lock. v0.8.0 can still read
+the schema. Old control replicas bypass reservations, can forget
+uncertain creates and can retain local 30-second quota blocks. A
+mixed rollout can exceed a runtime limit even if ordinary requests work.
+
+1. For admission protection throughout the transition use `Recreate`
+   for control or an equivalent cutover. Stop traffic, drain in-flight
+   operations and stop all old control workers, including warm pool
+   workers. Confirm terminating replicas have exited. Check for
+   outstanding Pods and resolve any unmatched creates before proceeding.
+2. Start the new control replicas and gateway. Check migrations through
+   version 9, both control images, ready service endpoints and a test
+   create in each namespace before restoring traffic. A completed
+   Deployment rollout alone can precede working NodePort routes.
+   No new permissions, templates or caller settings are required.
+3. Monitor quota refusals and investigate unresolved reservations with
+   `SELECT namespace,name,phase,confirm_after FROM pods WHERE create_attempt IS NOT NULL`.
+   A conflicting identity, unavailable GET or stuck deletion can hold a slot
+   indefinitely. Preserve service labels and the attempt annotation.
+   Check the API and workload identity before intervening.
+
+The 120-second hold starts at reservation and restarts on recording
+an ambiguous response. A late POST after expiry and a confirmed 404
+can temporarily exceed the runtime max or namespace soft cap.
+The orphan sweep uses managed-by and instance labels, requires no
+database row and waits for `orphanGrace` (two minutes from Pod creation)
+before deleting the UID seen by the informer. Missing labels or an
+unavailable watch can delay cleanup indefinitely. Service limits cannot
+replace Kubernetes hard quotas.
+
+To roll back, drain demand and warm creation, let the new workers
+resolve all uncertain creates and verify zero rows in the query above.
+Stop the new workers and recheck before starting v0.8.0. Keep both
+migrations installed. Downgrading the schema discards recovery state.
+Wait for endpoints again. Older controls resume their previous
+placement behavior. Gateway versions do not coordinate admission.
+For older upgrades follow the steps below as well. Existing fencing
+requirements still apply. See [ADR 0007](adr/0007-namespace-quota-recovery.md).
 
 ### Upgrading to v0.8.0
 
