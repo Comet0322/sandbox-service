@@ -36,9 +36,11 @@ func TestAdmissionMigration(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	var applied int
-	if err := legacy.db.QueryRow(ctx, `SELECT count(*) FROM goose_db_version WHERE version_id=8 AND is_applied`).Scan(&applied); err != nil || applied != 1 {
-		t.Fatalf("migration count %d: %v", applied, err)
+	for _, version := range []int{8, 9} {
+		var applied int
+		if err := legacy.db.QueryRow(ctx, `SELECT count(*) FROM goose_db_version WHERE version_id=$1 AND is_applied`, version).Scan(&applied); err != nil || applied != 1 {
+			t.Fatalf("migration %d count %d: %v", version, applied, err)
+		}
 	}
 	if err := legacy.DeletePodRow(ctx, old.Name); err != nil {
 		t.Fatal(err)

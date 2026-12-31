@@ -460,11 +460,14 @@ func (e *Engine) reconcilePods(ctx context.Context) error {
 		if known[kp.Name] || time.Since(kp.CreationTimestamp.Time) < orphanGrace || kp.DeletionTimestamp != nil {
 			continue
 		}
-		if p, err := e.st.GetPod(ctx, kp.Name); err == nil && p != nil {
+		if _, err := e.st.GetPod(ctx, kp.Name); !errors.Is(err, store.ErrNotFound) {
 			continue
 		}
-		e.audit("orphan pod deleted", "pod", kp.Name, "namespace", kp.Namespace)
-		_ = e.kc.Delete(ctx, kp.Namespace, kp.Name)
+		// A very late Create can outlive its reservation. Bind cleanup to
+		// the UID observed by the managed-Pod informer even in that case.
+		if err := e.kc.DeleteObserved(ctx, kp); err == nil {
+			e.audit("orphan pod deleted", "pod", kp.Name, "namespace", kp.Namespace)
+		}
 	}
 	return nil
 }
