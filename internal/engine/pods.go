@@ -245,7 +245,17 @@ func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string,
 		f := kube.APIFailure("create pod in "+ns, err)
 		e.m.PodFailure(string(f.Kind))
 		e.log.Warn("pod create refused", "namespace", ns, "kind", f.Kind, "error", f.What)
-		if finishErr := e.st.FinishCreate(ctx, p, false, f.Kind == kube.FailQuota); finishErr != nil {
+		// A transport failure or server error can arrive after the
+		// apiserver committed the Pod. Retire this unique name and
+		// keep counting it until reconciliation confirms absence.
+		uncertain := f.Kind == kube.FailAPI && !apierrors.IsTooManyRequests(err)
+		if uncertain {
+			if markErr := e.st.SetPodPhase(ctx, p.Name, store.PodDeleting, "create outcome unknown"); markErr != nil {
+				return nil, markErr
+			}
+			_ = e.kc.Delete(ctx, ns, p.Name)
+		}
+		if finishErr := e.st.FinishCreate(ctx, p, uncertain, f.Kind == kube.FailQuota); finishErr != nil {
 			return nil, finishErr
 		}
 		if f.Kind == kube.FailQuota {

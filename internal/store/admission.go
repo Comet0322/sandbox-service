@@ -42,7 +42,7 @@ func (s *Store) ReservePod(ctx context.Context, p *Pod, softCap, maxPods int) (b
 
 // FinishCreate atomically replaces a refused reservation with a shared
 // cooldown. A late result cannot overwrite a newer holder.
-func (s *Store) FinishCreate(ctx context.Context, p *Pod, created, quota bool) error {
+func (s *Store) FinishCreate(ctx context.Context, p *Pod, keepRow, quota bool) error {
 	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		query := `DELETE FROM pod_admission WHERE namespace=$1 AND holder=$2`
 		if quota {
@@ -51,7 +51,7 @@ func (s *Store) FinishCreate(ctx context.Context, p *Pod, created, quota bool) e
 		if _, err := tx.Exec(ctx, query, p.Namespace, p.Name); err != nil {
 			return err
 		}
-		if !created {
+		if !keepRow {
 			_, err := tx.Exec(ctx, `DELETE FROM pods WHERE name=$1`, p.Name)
 			return err
 		}
