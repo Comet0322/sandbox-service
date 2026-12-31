@@ -43,17 +43,18 @@ func TestAdmissionAcrossReplicas(t *testing.T) {
 	reserve(b, "runtime-limit", "b", "r", 2, 1, false)
 	reserve(b, "soft-cap", "a", "other", 1, 1, false)
 	finish(reserve(a, "refused", "a", "other", 2, 1, true), false)
-	reserve(b, "cooldown", "a", "third", 2, 1, false)
-	finish(reserve(b, "alternate", "b", "other", 2, 1, true), true)
+	finish(reserve(b, "different-runtime", "a", "third", 2, 1, true), true)
+	reserve(b, "cooldown", "a", "other", 3, 1, false)
+	finish(reserve(b, "alternate", "b", "other", 2, 2, true), true)
 	if ok, err := b.ReleasePod(ctx, old); err != nil || !ok {
 		t.Fatalf("release %v: %v", ok, err)
 	}
-	// A different runtime can use the slot immediately on the first replica.
-	finish(reserve(a, "probe", "a", "third", 2, 1, true), false)
+	// A previously refused runtime can use the slot immediately on the first replica.
+	finish(reserve(a, "probe", "a", "other", 2, 2, true), false)
 	if ok, err := a.ReleasePod(ctx, old); err != nil || ok {
 		t.Fatalf("duplicate release %v: %v", ok, err)
 	}
-	reserve(b, "duplicate-probe", "a", "r", 2, 1, false)
+	reserve(b, "duplicate-probe", "a", "other", 2, 2, false)
 }
 
 func TestExpiredAdmission(t *testing.T) {
