@@ -64,6 +64,9 @@ func (e *Engine) endFrozenEntry(ctx context.Context, sb *store.Sandbox, rt *conf
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	for e.kc.Retiring(ctx, pd) {
+		if ok, err := e.st.OwnsPause(ctx, sb); err != nil || !ok {
+			return
+		}
 		res, err := e.ex.Run(ctx, e.clientBase(rt, pd.Status.PodIP), e.keys.Execd(sb.ID, sb.Generation), endEntryScript, map[string]string{"ENTRY": strings.TrimPrefix(entry, "ENTRY ")}, time.Second)
 		if err != nil || !strings.Contains(res.Stdout, "WAIT") || sleep(ctx, 200*time.Millisecond) != nil {
 			return

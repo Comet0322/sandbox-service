@@ -1152,3 +1152,14 @@ func (s *Store) PodBindings(ctx context.Context, client string, runtimes []strin
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[PodBinding])
 }
+
+// OwnsPause checks that the operation still owns this exact retiring
+// assignment. A stale worker must stop sending commands after handoff.
+func (s *Store) OwnsPause(ctx context.Context, sb *Sandbox) (bool, error) {
+	var ok bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT FROM sandboxes
+ WHERE id=$1 AND op_owner=$2 AND op_until>clock_timestamp() AND state='Pausing'
+ AND pod=$3 AND namespace=$4 AND generation=$5 AND pod_ip IS NULL)`,
+		sb.ID, sb.Lease, sb.Pod, sb.Namespace, sb.Generation).Scan(&ok)
+	return ok, err
+}

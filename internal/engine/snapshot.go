@@ -126,7 +126,7 @@ while :; do
     case $keep in *" $p "*) continue ;; esac
     info "$p" || continue
     case $st in T|t|Z|X) continue ;; esac
-    q=$p hit=
+    original=$born q=$p hit=
     while :; do
       if [ "$q" = "$root" ]; then hit=1; break; fi
       if [ "$q" = "$$" ] || [ "$q" -le 1 ] || ! info "$q"; then break; fi
@@ -135,7 +135,7 @@ while :; do
     [ -n "$hit" ] || continue
     if kill -STOP "$p" 2>/dev/null; then
       stopped="$stopped $p"
-      if info "$p" && [ "$pp" = 1 ] && [ "$pgid" = "$p" ]; then
+      if info "$p" && [ "$born" = "$original" ] && [ "$pp" = 1 ] && [ "$pgid" = "$p" ]; then
         case "$entry" in
           ""|"$p:$born") entry="$p:$born" ;;
           *) entry=multiple ;;
