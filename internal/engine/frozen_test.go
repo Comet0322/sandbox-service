@@ -19,7 +19,7 @@ import (
 )
 
 func TestFrozenEntryRechecksIdentity(t *testing.T) {
-	for _, change := range []string{"UID", "lease", "interrupted", "interrupted-lease", "rejected"} {
+	for _, change := range []string{"UID", "lease", "interrupted", "interrupted-lease", "rejected", "uncertain", "auth"} {
 		t.Run(change, func(t *testing.T) { checkFrozenRetry(t, change) })
 	}
 }
@@ -45,6 +45,16 @@ func checkFrozenRetry(t *testing.T, change string) {
 		n := calls.Add(1)
 		if change == "interrupted" && n <= 2 {
 			fmt.Fprint(w, interrupted)
+			return
+		}
+		if change == "auth" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if change == "uncertain" {
+			fmt.Fprint(w, `data: {"type":"stdout","text":"unexpected"}
+
+`, interrupted)
 			return
 		}
 		if change == "rejected" {
