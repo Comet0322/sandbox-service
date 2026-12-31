@@ -63,12 +63,28 @@ func (e *Engine) endFrozenEntry(ctx context.Context, sb *store.Sandbox, rt *conf
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	retriedTERM := false
 	for e.kc.Retiring(ctx, pd) {
 		if ok, err := e.st.OwnsPause(ctx, sb); err != nil || !ok {
 			return
 		}
 		res, err := e.ex.Run(ctx, e.clientBase(rt, pd.Status.PodIP), e.keys.Execd(sb.ID, sb.Generation), endEntryScript, map[string]string{"ENTRY": strings.TrimPrefix(entry, "ENTRY ")}, time.Second)
-		if err != nil || !strings.Contains(res.Stdout, "WAIT") || sleep(ctx, 200*time.Millisecond) != nil {
+		if err != nil {
+			return
+		}
+		// While forwarding TERM to the entrypoint, execd also signals
+		// other active command groups. Retry that interruption once,
+		// with the same lease, Pod and process checks as a WAIT.
+		if res.Terminated {
+			if retriedTERM {
+				return
+			}
+			retriedTERM = true
+			e.log.Info("retrying frozen entrypoint check interrupted by TERM", "pod", pd.Name)
+		} else if strings.TrimSpace(res.Stdout) != "WAIT" {
+			return
+		}
+		if sleep(ctx, 200*time.Millisecond) != nil {
 			return
 		}
 	}

@@ -86,9 +86,10 @@ func (c *Client) Bind(ctx context.Context, base, ticket string, b Binding) error
 
 // Result is how a foreground command ended.
 type Result struct {
-	ExitCode int
-	Stdout   string
-	Stderr   string
+	Terminated bool // execd reported SIGTERM on the command itself
+	ExitCode   int
+	Stdout     string
+	Stderr     string
 }
 
 // Run runs a shell command in the foreground and collects its output. env
@@ -192,8 +193,10 @@ type event struct {
 	Text     string `json:"text"`
 	ExitCode *int   `json:"exit_code"`
 	Error    *struct {
-		Name  string `json:"ename"`
-		Value string `json:"evalue"`
+		Name      string   `json:"ename"`
+		Value     string   `json:"evalue"`
+		Traceback []string `json:"traceback"`
+		Code      *int     `json:"exit_code"`
 	} `json:"error"`
 }
 
@@ -239,6 +242,9 @@ func ParseEvents(r io.Reader) (*Result, error) {
 				res.ExitCode = *ev.ExitCode
 			}
 			if ev.Error != nil {
+				failure := ev.Error
+				res.Terminated = failure.Name == "CommandExecError" && failure.Value == "-1" && failure.Code != nil && *failure.Code == -1 &&
+					len(failure.Traceback) == 1 && failure.Traceback[0] == "signal: terminated"
 				errb.WriteString(ev.Error.Name + ": " + ev.Error.Value)
 			}
 			if res.ExitCode < 0 {

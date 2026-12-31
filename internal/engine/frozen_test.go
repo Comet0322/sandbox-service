@@ -19,7 +19,7 @@ import (
 )
 
 func TestFrozenEntryRechecksIdentity(t *testing.T) {
-	for _, change := range []string{"UID", "lease"} {
+	for _, change := range []string{"UID", "lease", "interrupted", "interrupted-lease", "rejected"} {
 		t.Run(change, func(t *testing.T) { checkFrozenRetry(t, change) })
 	}
 }
@@ -37,15 +37,31 @@ func checkFrozenRetry(t *testing.T, change string) {
 		t.Fatal(err)
 	}
 	sb := claimRetirement(t, st)
+	const interrupted = `data: {"type":"error","error":{"ename":"CommandExecError","evalue":"-1","traceback":["signal: terminated"],"exit_code":-1}}
+
+`
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if calls.Add(1) != 1 {
+		n := calls.Add(1)
+		if change == "interrupted" && n <= 2 {
+			fmt.Fprint(w, interrupted)
+			return
+		}
+		if change == "rejected" {
+			fmt.Fprint(w, strings.Replace(interrupted, "signal: terminated", "signal: killed", 1))
+			return
+		}
+		if n != 1 {
 			t.Error("sent to replacement")
 			return
 		}
-		if change == "lease" {
+		if strings.HasSuffix(change, "lease") {
 			if err := st.ReleaseOp(ctx, sb.ID, sb.Lease); err != nil {
 				t.Error(err)
+			}
+			if change == "interrupted-lease" {
+				fmt.Fprint(w, interrupted)
+				return
 			}
 		} else {
 			replacement := p.DeepCopy()
@@ -67,7 +83,11 @@ func checkFrozenRetry(t *testing.T, change string) {
 	for _, entry := range []string{"", "ENTRY multiple", "ENTRY 4:0;", "ENTRY 17:777"} {
 		e.endFrozenEntry(ctx, sb, rt, p, entry)
 	}
-	if calls.Load() != 1 {
+	want := int32(1)
+	if change == "interrupted" {
+		want = 2
+	}
+	if calls.Load() != want {
 		t.Fatalf("calls=%d", calls.Load())
 	}
 }
