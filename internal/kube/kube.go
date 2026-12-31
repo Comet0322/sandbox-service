@@ -33,12 +33,13 @@ import (
 
 // Labels on every pod of the service.
 const (
-	ManagedBy      = "app.kubernetes.io/managed-by"
-	ManagedByValue = "sandbox-service"
-	InstanceLabel  = "sandbox-service/instance"
-	RuntimeLabel   = "sandbox-service/runtime"
-	HashLabel      = "sandbox-service/template"
-	RoleLabel      = "sandbox-service/role"
+	AttemptAnnotation = "sandbox-service/create-attempt"
+	ManagedBy         = "app.kubernetes.io/managed-by"
+	ManagedByValue    = "sandbox-service"
+	InstanceLabel     = "sandbox-service/instance"
+	RuntimeLabel      = "sandbox-service/runtime"
+	HashLabel         = "sandbox-service/template"
+	RoleLabel         = "sandbox-service/role"
 )
 
 // Client is the service's view of Kubernetes.
@@ -242,14 +243,11 @@ func (c *Client) ResolveOwner(ctx context.Context, ns, owner string) error {
 	return nil
 }
 
-// Create creates a pod; one that already exists (a retry) is not an error.
+// Create never adopts an existing Pod solely by name.
 func (c *Client) Create(ctx context.Context, pd *corev1.Pod) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	_, err := c.cs.CoreV1().Pods(pd.Namespace).Create(ctx, pd, metav1.CreateOptions{})
-	if apierrors.IsAlreadyExists(err) {
-		return nil
-	}
 	return err
 }
 
@@ -592,4 +590,21 @@ func (c *Client) Retiring(ctx context.Context, original *corev1.Pod) bool {
 	pd, err := c.cs.CoreV1().Pods(original.Namespace).Get(ctx, original.Name, metav1.GetOptions{})
 	return err == nil && pd.DeletionTimestamp != nil && original.UID != "" && pd.UID == original.UID &&
 		pd.Status.Phase == corev1.PodRunning && original.Status.PodIP != "" && pd.Status.PodIP == original.Status.PodIP
+}
+
+// CurrentPod bypasses the watch when recovering a lost Create response.
+func (c *Client) CurrentPod(ctx context.Context, ns, name string) (*corev1.Pod, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return c.cs.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
+}
+
+// DeleteObserved never removes a replacement that arrived after GET.
+func (c *Client) DeleteObserved(ctx context.Context, pd *corev1.Pod) error {
+	if pd.UID == "" {
+		return fmt.Errorf("cannot retire a Pod without a UID")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return c.cs.CoreV1().Pods(pd.Namespace).Delete(ctx, pd.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pd.UID}})
 }

@@ -200,7 +200,7 @@ func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string,
 		// Give a warm pod's place to the sandbox.
 		var spare *store.Pod
 		for _, p := range pods {
-			if p.Runtime == rt.Name && p.SandboxID == "" {
+			if p.Runtime == rt.Name && p.SandboxID == "" && p.Attempt == "" {
 				spare = p
 				break
 			}
@@ -218,7 +218,7 @@ func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string,
 		if err != nil {
 			return nil, err
 		}
-		p := &store.Pod{Name: e.cfg.Instance + "-" + secret.RandomID(5), Namespace: ns, Runtime: rt.Name, Hash: rt.Hash,
+		p := &store.Pod{Attempt: secret.RandomID(16), Name: e.cfg.Instance + "-" + secret.RandomID(5), Namespace: ns, Runtime: rt.Name, Hash: rt.Hash,
 			SandboxID: sandbox, Generation: gen, RestoreSnapshot: restoreSnap, Phase: store.PodStarting, CreatedAt: time.Now()}
 		cap := 0
 		if c := e.cfg.Namespace(ns); c != nil {
@@ -233,10 +233,14 @@ func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string,
 			continue
 		}
 		pd := e.kc.Render(e.cfg, rt, e.keys, kube.PodSpec{Name: p.Name, Namespace: ns, Restore: restoreKey != "", Override: override})
+		if pd.Annotations == nil {
+			pd.Annotations = map[string]string{}
+		}
+		pd.Annotations[kube.AttemptAnnotation] = p.Attempt
 		err = e.kc.Create(ctx, pd)
 		if err == nil {
 			if finishErr := e.st.FinishCreate(ctx, p, true, false); finishErr != nil {
-				e.log.Warn("pod admission release failed", "namespace", ns)
+				return nil, finishErr
 			}
 			e.audit("pod created", "pod", p.Name, "namespace", ns, "runtime", rt.Name, "sandbox", sandbox, "restore", restoreKey != "")
 			e.m.PodCreated(rt.Name)
@@ -250,10 +254,7 @@ func (e *Engine) newPod(ctx context.Context, rt *config.Runtime, sandbox string,
 		// keep counting it until reconciliation confirms absence.
 		uncertain := f.Kind == kube.FailAPI && !apierrors.IsTooManyRequests(err)
 		if uncertain {
-			if markErr := e.st.SetPodPhase(ctx, p.Name, store.PodDeleting, "create outcome unknown"); markErr != nil {
-				return nil, markErr
-			}
-			_ = e.kc.Delete(ctx, ns, p.Name)
+			p.Phase = store.PodDeleting
 		}
 		if finishErr := e.st.FinishCreate(ctx, p, uncertain, f.Kind == kube.FailQuota); finishErr != nil {
 			return nil, finishErr
@@ -469,6 +470,10 @@ func (e *Engine) reconcilePods(ctx context.Context) error {
 }
 
 func (e *Engine) reconcilePod(ctx context.Context, p *store.Pod) {
+	if p.Attempt != "" {
+		e.reconcileAttempt(ctx, p)
+		return
+	}
 	kp := e.kc.Get(p.Namespace, p.Name)
 	if kp != nil && kp.DeletionTimestamp != nil && p.Phase != store.PodDeleting {
 		// The row was read before a replica (this one or another) chose to
@@ -691,4 +696,33 @@ func (e *Engine) RuntimesHealth() []RuntimeHealth {
 		out = append(out, RuntimeHealth{Runtime: name, Healthy: why == "", Reason: why})
 	}
 	return out
+}
+
+// A reset does not cancel a POST already queued at the apiserver. Do
+// not infer absence from an early 404. Keep the slot reserved across
+// restarts until we retire a verified UID or the quarantine expires.
+func (e *Engine) reconcileAttempt(ctx context.Context, p *store.Pod) {
+	if p.Phase != store.PodDeleting {
+		if p.ConfirmDue {
+			_ = e.st.ExpireAttempt(ctx, p)
+		}
+		return
+	}
+	pd, err := e.kc.CurrentPod(ctx, p.Namespace, p.Name)
+	if apierrors.IsNotFound(err) {
+		if p.ConfirmDue || p.ObservedUID != "" {
+			if released, err := e.st.ReleasePod(ctx, p); err == nil && released {
+				e.capacityReleased()
+			}
+		}
+		return
+	}
+	if err != nil || pd.UID == "" || pd.Annotations[kube.AttemptAnnotation] != p.Attempt ||
+		pd.Labels[kube.ManagedBy] != kube.ManagedByValue || pd.Labels[kube.InstanceLabel] != e.cfg.Instance ||
+		pd.Labels[kube.RuntimeLabel] != p.Runtime || pd.Labels[kube.HashLabel] != p.Hash || pd.Labels[kube.RoleLabel] != "sandbox" {
+		return
+	}
+	if ok, err := e.st.PinAttempt(ctx, p, string(pd.UID)); err == nil && ok && pd.DeletionTimestamp == nil {
+		_ = e.kc.DeleteObserved(ctx, pd)
+	}
 }

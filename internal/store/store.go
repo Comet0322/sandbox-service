@@ -604,15 +604,18 @@ type Pod struct {
 	Reason          string
 	CreatedAt       time.Time
 	ReadyAt         *time.Time
+	Attempt         string `json:"-"`
+	ObservedUID     string `json:"-"`
+	ConfirmDue      bool   `json:"-"`
 }
 
 const podCols = `name, namespace, runtime, hash, coalesce(sandbox_id, ''), generation, coalesce(restore_snapshot, ''),
-	phase, coalesce(ip, ''), reason, created_at, ready_at`
+	phase, coalesce(ip, ''), reason, created_at, ready_at,coalesce(create_attempt,''),coalesce(observed_uid,''), coalesce(confirm_after<=clock_timestamp(),false)`
 
 func scanPod(row pgx.Row) (*Pod, error) {
 	var p Pod
 	err := row.Scan(&p.Name, &p.Namespace, &p.Runtime, &p.Hash, &p.SandboxID, &p.Generation, &p.RestoreSnapshot,
-		&p.Phase, &p.IP, &p.Reason, &p.CreatedAt, &p.ReadyAt)
+		&p.Phase, &p.IP, &p.Reason, &p.CreatedAt, &p.ReadyAt, &p.Attempt, &p.ObservedUID, &p.ConfirmDue)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -693,7 +696,7 @@ func (s *Store) ClaimWarmPod(ctx context.Context, runtime, hash, sandbox string,
 // meanwhile; false then.
 func (s *Store) TakeSpare(ctx context.Context, name, why string) (bool, error) {
 	tag, err := s.db.Exec(ctx, `UPDATE pods SET phase = 'deleting', reason = $2
-		WHERE name = $1 AND sandbox_id IS NULL AND phase IN ('starting', 'ready')`, name, why)
+		WHERE name = $1 AND sandbox_id IS NULL AND create_attempt IS NULL AND phase IN ('starting', 'ready')`, name, why)
 	if err != nil {
 		return false, err
 	}
