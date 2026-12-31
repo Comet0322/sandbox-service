@@ -75,13 +75,13 @@ func (e *Engine) endFrozenEntry(ctx context.Context, sb *store.Sandbox, rt *conf
 		// While forwarding TERM to the entrypoint, execd also signals
 		// other active command groups. Retry that interruption once,
 		// with the same lease, Pod and process checks as a WAIT.
-		if res.Terminated {
-			if retriedTERM || res.Stdout != "" || res.Stderr != "CommandExecError: -1" {
+		if res.CommandFailed(-1, "signal: terminated") {
+			if retriedTERM || res.Stdout != "" {
 				return
 			}
 			retriedTERM = true
 			e.log.Info("retrying frozen entrypoint check interrupted by TERM", "pod", pd.Name)
-		} else if strings.TrimSpace(res.Stdout) != "WAIT" {
+		} else if !res.CommandFailed(2, "exit status 2") || res.Stdout != "WAIT\n" {
 			return
 		}
 		if sleep(ctx, 200*time.Millisecond) != nil {

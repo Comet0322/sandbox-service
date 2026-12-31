@@ -85,7 +85,11 @@ func checkFrozenRetry(t *testing.T, change string) {
 				t.Error(err)
 			}
 		}
-		fmt.Fprint(w, "data: {\"type\":\"stdout\",\"text\":\"WAIT\"}\n\ndata: {\"type\":\"execution_complete\",\"exit_code\":1}\n\n")
+		fmt.Fprint(w, `data: {"type":"stdout","text":"WAIT\n"}
+
+data: {"type":"error","error":{"ename":"CommandExecError","evalue":"2","traceback":["exit status 2"],"exit_code":2}}
+
+`)
 	}))
 	defer srv.Close()
 	rt := &config.Runtime{ExecdSpec: config.Execd{Port: srv.Listener.Addr().(*net.TCPAddr).Port}}

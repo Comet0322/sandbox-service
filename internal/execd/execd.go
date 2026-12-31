@@ -13,6 +13,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -86,10 +87,35 @@ func (c *Client) Bind(ctx context.Context, base, ticket string, b Binding) error
 
 // Result is how a foreground command ended.
 type Result struct {
-	Terminated bool // execd reported SIGTERM on the command itself
-	ExitCode   int
-	Stdout     string
-	Stderr     string
+	ExitCode int
+	Stdout   string
+	Stderr   string
+	failure  string
+}
+
+// CommandFailed confirms a single, consistent foreground command error
+// without any separate stderr. Ordinary callers keep ParseEvents' tolerant
+// exit code and output handling, including for older execd versions.
+func (r *Result) CommandFailed(code int, trace string) bool {
+	if r.failure == "" {
+		return false
+	}
+	var ev struct {
+		Code  *int `json:"exit_code"`
+		Error struct {
+			Name      string   `json:"ename"`
+			Value     string   `json:"evalue"`
+			Traceback []string `json:"traceback"`
+			Code      *int     `json:"exit_code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(r.failure), &ev) != nil {
+		return false
+	}
+	f := ev.Error
+	return (ev.Code == nil || *ev.Code == code) && f.Code != nil && *f.Code == code &&
+		f.Name == "CommandExecError" && f.Value == strconv.Itoa(code) &&
+		len(f.Traceback) == 1 && f.Traceback[0] == trace
 }
 
 // Run runs a shell command in the foreground and collects its output. env
@@ -193,10 +219,8 @@ type event struct {
 	Text     string `json:"text"`
 	ExitCode *int   `json:"exit_code"`
 	Error    *struct {
-		Name      string   `json:"ename"`
-		Value     string   `json:"evalue"`
-		Traceback []string `json:"traceback"`
-		Code      *int     `json:"exit_code"`
+		Name  string `json:"ename"`
+		Value string `json:"evalue"`
 	} `json:"error"`
 }
 
@@ -207,7 +231,7 @@ const maxOutput = 1 << 20
 func ParseEvents(r io.Reader) (*Result, error) {
 	var out, errb strings.Builder
 	res := &Result{ExitCode: -1}
-	done := false
+	done, ambiguous := false, false
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 4*maxOutput)
 	for sc.Scan() {
@@ -218,7 +242,11 @@ func ParseEvents(r io.Reader) (*Result, error) {
 		}
 		var ev event
 		if json.Unmarshal([]byte(line), &ev) != nil {
+			ambiguous = true
 			continue
+		}
+		if done || ev.Type == "stderr" {
+			ambiguous = true
 		}
 		switch ev.Type {
 		case "stdout":
@@ -237,20 +265,21 @@ func ParseEvents(r io.Reader) (*Result, error) {
 				res.ExitCode = 0
 			}
 		case "error":
+			res.failure = line
 			done = true
 			if ev.ExitCode != nil {
 				res.ExitCode = *ev.ExitCode
 			}
 			if ev.Error != nil {
-				failure := ev.Error
-				res.Terminated = failure.Name == "CommandExecError" && failure.Value == "-1" && failure.Code != nil && *failure.Code == -1 &&
-					len(failure.Traceback) == 1 && failure.Traceback[0] == "signal: terminated"
 				errb.WriteString(ev.Error.Name + ": " + ev.Error.Value)
 			}
 			if res.ExitCode < 0 {
 				res.ExitCode = 1
 			}
 		}
+	}
+	if ambiguous {
+		res.failure = ""
 	}
 	res.Stdout, res.Stderr = out.String(), errb.String()
 	if err := sc.Err(); err != nil {
