@@ -586,3 +586,10 @@ func (c *Client) ListSandboxPods(ctx context.Context, ns string) ([]corev1.Pod, 
 	}
 	return list.Items, nil
 }
+
+// Retiring confirms the original Pod still owns this address during deletion.
+func (c *Client) Retiring(ctx context.Context, original *corev1.Pod) bool {
+	pd, err := c.cs.CoreV1().Pods(original.Namespace).Get(ctx, original.Name, metav1.GetOptions{})
+	return err == nil && pd.DeletionTimestamp != nil && original.UID != "" && pd.UID == original.UID &&
+		pd.Status.Phase == corev1.PodRunning && original.Status.PodIP != "" && pd.Status.PodIP == original.Status.PodIP
+}

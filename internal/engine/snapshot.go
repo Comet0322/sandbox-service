@@ -108,7 +108,7 @@ const stopScript = `root=${STOP_ROOT:-1}
 info() {
   IFS= read -r l 2>/dev/null < "/proc/$1/stat" || return 1
   set -- ${l##*') '}
-  st=$1 pp=$2
+  st=$1 pp=$2 pgid=$3 born=${20}
 }
 keep=" 1 $$ "
 p=$$
@@ -118,7 +118,7 @@ for d in /proc/[0-9]*; do
   case $x in */execd) keep="$keep${d#/proc/} " ;; esac
 done
 round=0
-stopped=
+stopped= entry=
 while :; do
   left=0
   for d in /proc/[0-9]*; do
@@ -133,14 +133,22 @@ while :; do
       q=$pp
     done
     [ -n "$hit" ] || continue
-    kill -STOP "$p" 2>/dev/null && stopped="$stopped $p"
+    if kill -STOP "$p" 2>/dev/null; then
+      stopped="$stopped $p"
+      if info "$p" && [ "$pp" = 1 ] && [ "$pgid" = "$p" ]; then
+        case "$entry" in
+          ""|"$p:$born") entry="$p:$born" ;;
+          *) entry=multiple ;;
+        esac
+      fi
+    fi
     left=$((left+1))
   done
   [ "$left" -eq 0 ] && break
   round=$((round+1))
   if [ "$round" -ge 20 ]; then echo "$left processes could not be stopped" >&2; exit 1; fi
 done
-echo "STOPPED$stopped"`
+echo "ENTRY ${entry:-none} STOPPED$stopped"`
 
 // continueScript continues (SIGCONT) the processes stopScript stopped,
 // STOP_PIDS, after a pause whose snapshot failed.
@@ -153,17 +161,17 @@ echo CONTINUED`
 // that is the workload container's own; in sidecar mode it is the sidecar,
 // whose processes are the clients' commands (the template's own container
 // is out of its reach).
-// It returns the PIDs it stopped, for continueWorkload.
-func (e *Engine) stopWorkload(ctx context.Context, sb *store.Sandbox, rt *config.Runtime, ip string) (string, error) {
+// It returns PIDs for continueWorkload and a unique entrypoint candidate.
+func (e *Engine) stopWorkload(ctx context.Context, sb *store.Sandbox, rt *config.Runtime, ip string) (string, string, error) {
 	res, err := e.ex.Run(ctx, e.clientBase(rt, ip), e.keys.Execd(sb.ID, sb.Generation), stopScript, nil, time.Minute)
 	if err != nil {
-		return "", fmt.Errorf("stop the workload: execd: %w", err)
+		return "", "", fmt.Errorf("stop the workload: execd: %w", err)
 	}
-	_, pids, ok := strings.Cut(res.Stdout, "STOPPED")
+	entries, pids, ok := strings.Cut(res.Stdout, "STOPPED")
 	if res.ExitCode != 0 || !ok {
-		return "", fmt.Errorf("stop the workload: exited with %d: %s", res.ExitCode, lastLine(res.Stderr))
+		return "", "", fmt.Errorf("stop the workload: exited with %d: %s", res.ExitCode, lastLine(res.Stderr))
 	}
-	return strings.TrimSpace(pids), nil
+	return strings.TrimSpace(pids), strings.TrimSpace(entries), nil
 }
 
 // continueWorkload continues the processes stopWorkload stopped, once, on

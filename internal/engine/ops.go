@@ -308,7 +308,7 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 	}
 	ready, stopped := priorPause(snaps, sb.TransitionAt)
 	if ready != nil {
-		return e.finishPause(ctx, sb, ready.ID, *ready.Size, 0)
+		return e.finishPause(ctx, sb, ready.ID, *ready.Size, 0, nil)
 	}
 	if stopped {
 		// An earlier attempt may have stopped its processes: it cannot go
@@ -353,7 +353,8 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 	// From here the workload's processes are stopped: activity no longer
 	// cancels the pause, and only this attempt, which knows what it
 	// stopped, can take the sandbox back to Running.
-	pids, err := e.stopWorkload(ctx, sb, rt, p.IP)
+	target := e.pauseTarget(sb, rt, p)
+	pids, entry, err := e.stopWorkload(ctx, sb, rt, p.IP)
 	stoppedHere := err == nil
 	var res *snapResult
 	if err == nil {
@@ -379,10 +380,14 @@ func (e *Engine) pause(ctx context.Context, sb *store.Sandbox, rt *config.Runtim
 		return fail(ReasonPauseFailed, err.Error())
 	}
 	sn.State, sn.Size, sn.SHA256 = store.SnapReady, &res.Size, res.SHA256
-	if _, err := e.st.FinishSnapshot(ctx, sn); err != nil {
+	saved, err := e.st.FinishSnapshot(ctx, sn)
+	if err != nil {
 		return err
 	}
-	return e.finishPause(ctx, sb, snapID, res.Size, res.Took)
+	if !saved {
+		return errors.New("pause snapshot was not committed")
+	}
+	return e.finishPause(ctx, sb, snapID, res.Size, res.Took, func() { e.endFrozenEntry(ctx, sb, rt, target, entry) })
 }
 
 // priorPause reads the pause snapshots of a pause that began at since:
@@ -403,12 +408,15 @@ func priorPause(snaps []*store.Snapshot, since time.Time) (ready *store.Snapshot
 
 // finishPause deletes the pod of a sandbox whose pause snapshot is ready.
 // The pod's address is cleared first, so the gateway stops forwarding.
-func (e *Engine) finishPause(ctx context.Context, sb *store.Sandbox, snapID string, size int64, took time.Duration) error {
+func (e *Engine) finishPause(ctx context.Context, sb *store.Sandbox, snapID string, size int64, took time.Duration, afterDelete func()) error {
 	sb.PodIP = ""
 	if err := e.st.SaveOp(ctx, sb, sb.Lease, false); err != nil {
 		return err
 	}
 	if err := e.retire(ctx, sb, "paused"); err != nil {
+		if errors.Is(err, errPodPresent) && afterDelete != nil {
+			afterDelete()
+		}
 		return err
 	}
 	now := time.Now()

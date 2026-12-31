@@ -63,7 +63,7 @@ func TestFencedRetirement(t *testing.T) {
 			attempt := func(e *Engine, sb *store.Sandbox) error {
 				switch state {
 				case store.Pausing:
-					return e.finishPause(ctx, sb, "snap", 1, 0)
+					return e.finishPause(ctx, sb, "snap", 1, 0, nil)
 				case store.Stopping:
 					return e.stop(ctx, sb)
 				case store.Resuming:
